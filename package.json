@@ -1,0 +1,12 @@
+{
+  "name": "juhe-shell",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Pages/Workers 壳源分离影视聚合框架：空壳部署、远程源导入、KV 持久化、同源网关",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node tools/source_check.mjs --file sources/demo.js && node tools/source_check.mjs --file sources/tutorial.js"
+  }
+}

@@ -1,0 +1,206 @@
+# 部署指南
+
+本文覆盖：构建壳、部署到 Cloudflare Pages、绑定 KV、部署源 Worker、导入与验证、更新与排错。
+
+---
+
+## 0. 前置条件
+
+- 一个 Cloudflare 账号（Pages 免费计划即可，KV 免费额度足够存源列表）
+- 本地 Node.js ≥ 18（仅构建与自检需要，不装任何 npm 依赖）
+- 可选：`wrangler`（`npx wrangler` 即可，或 Dashboard 网页操作）
+
+```bash
+git clone https://github.com/pqq234/juhe-shell.git
+cd juhe-shell
+node build.mjs
+# [build] _worker.js 已生成：约 470 KB，内置源 0 个（）
+```
+
+> `_worker.js` 是唯一需要上传到 Pages 的文件，已被 `.gitignore` 忽略，每次改壳或改内置源后重新执行 `node build.mjs`。
+
+---
+
+## 1. 部署壳（Cloudflare Pages）
+
+### 方式 A：wrangler 命令行
+
+```bash
+npx wrangler login
+npx wrangler pages deploy . --project-name=juhe-shell
+```
+
+首次部署按提示创建项目；成功后输出 `https://juhe-shell.pages.dev`（或你项目名对应的域名）。
+
+### 方式 B：Dashboard 直接上传
+
+1. 执行 `node build.mjs`，确认项目根目录有 `_worker.js`、`index.html`。
+2. 打开 Cloudflare Dashboard → **Workers & Pages → 创建 → Pages → 直接上传**。
+3. 项目名填 `juhe-shell`（可自定义），把整个项目目录拖进去 → 部署。
+
+### 首次打开验证
+
+打开 `https://<your-shell>.pages.dev`，应是空壳引导页：底部/中间显示「还没有数据源」和「＋ 导入源」。顶栏「换源」显示空壳状态。
+
+```bash
+curl https://<your-shell>.pages.dev/health
+# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":false}
+```
+
+此时 `kv:false` 正常，下一步绑定 KV。
+
+---
+
+## 2. 绑定 KV（导入源长期保存）
+
+1. Dashboard → **Storage & Databases → KV**（或 Workers & Pages → KV）→ 创建一个 namespace，例如 `juhe-sources`。
+2. 回到你的 Pages 项目 → **Settings → Bindings → 添加 → KV namespace**：
+   - **变量名（Variable name）** 填 `SOURCES`（必须完全一致）
+   - **KV namespace** 选择刚创建的命名空间
+3. 保存后进入 **Deployments**，对最新部署点 **Retry deployment**（让绑定生效）。
+4. 再验证：
+
+```bash
+curl https://<your-shell>.pages.dev/health
+# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":true}
+```
+
+`"kv":true` 即生效。之后在页面导入的源会写入 KV key `sources_state`，重新部署、换节点、清缓存都不会丢。
+
+> 如果 `wrangler.toml` 管理 Pages 项目，也可以在配置里声明：
+>
+> ```toml
+> name = "juhe-shell"
+> pages_build_output_dir = "."
+> compatibility_date = "2026-01-01"
+>
+> [[kv_namespaces]]
+> binding = "SOURCES"
+> id = "<你的 KV namespace id>"
+> ```
+>
+> 再 `npx wrangler pages deploy . --project-name=juhe-shell`。注意不要把含真实 id 的配置文件提交进公开仓库。
+
+---
+
+## 3. 可选环境变量
+
+在 Pages 项目 → **Settings → Variables and Secrets** 中添加（修改后需重新部署）：
+
+| 名称 | 示例 | 说明 |
+| --- | --- | --- |
+| `ADMIN_TOKEN` | 一串随机长口令 | 设置后导入/移除/刷新需要口令：页面弹层底部「管理口令」、请求头 `x-admin-token: <口令>`、或 body `token` 字段。公开部署强烈建议设置。 |
+| `SOURCE_PACKS` | `https://a.workers.dev,https://b.workers.dev` | 预置远程源/订阅，多个用逗号或空格分隔；支持源 Worker 地址、源包 JSON URL、订阅合集 JSON URL。随壳启动加载，页面不可移除。 |
+| `ALLOW_PRIVATE_SOURCES` | `1` | 仅本机调试：允许导入 `127.0.0.1` / 内网地址的源。线上不要设置。 |
+
+---
+
+## 4. 部署源 Worker
+
+源就是一个独立 Worker。下面用示例源演示，自写源流程完全一样。
+
+### 方式 A：Dashboard 粘贴（最快）
+
+1. Dashboard → **Workers & Pages → 创建 → Worker**，起名如 `juhe-src-demo`。
+2. 点「编辑代码」，删掉模板代码，把 `sources/demo.js` **整份**粘贴进去 → 部署。
+3. 打开 `https://juhe-src-demo.<你的子域>.workers.dev/source.json`，能看到 `{"api":1,"id":"demo",...}` 即成功。
+4. 打开 `/health` 应返回 `{"ok":true,"id":"demo",...}`。
+
+### 方式 B：wrangler 部署
+
+```bash
+mkdir -p workers/demo && cp sources/demo.js workers/demo/worker.js
+cat > workers/demo/wrangler.toml <<'EOF'
+name = "juhe-src-demo"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+EOF
+cd workers/demo && npx wrangler deploy
+```
+
+（`workers/` 可自行加入 `.gitignore` 或只保留源文件在 `sources/`，不必把临时目录提交进仓库。）
+
+### 上线前自检
+
+```bash
+node tools/source_check.mjs --file sources/demo.js            # 部署前本地自检
+node tools/source_check.mjs https://juhe-src-demo.<你的子域>.workers.dev  # 部署后线上自检
+```
+
+---
+
+## 5. 在壳里导入源
+
+页面方式：打开壳 → 点「＋ 导入源」→ 粘贴源 Worker 根地址（如 `https://juhe-src-demo.<你的子域>.workers.dev`）→ 点「导入源」。成功后自动切到新源，引导页消失；换源下拉里出现带「导入」徽标的源，右侧 `✕` 可移除。
+
+接口方式：
+
+```bash
+SHELL=https://<your-shell>.pages.dev
+TOKEN=你的ADMIN_TOKEN（未设置可去掉 -H）
+
+curl -X POST "$SHELL/api/sources/import" \
+  -H 'content-type: application/json' -H "x-admin-token: $TOKEN" \
+  -d '{"url":"https://juhe-src-demo.<你的子域>.workers.dev"}'
+
+curl "$SHELL/api/sources"
+curl -X POST "$SHELL/api/sources/remove" -H 'content-type: application/json' -H "x-admin-token: $TOKEN" -d '{"id":"demo"}'
+```
+
+也可以导入示例源包/订阅：
+
+```bash
+curl -X POST "$SHELL/api/sources/import" \
+  -H 'content-type: application/json' \
+  --data-binary @packs/example-source.json
+```
+
+（使用前把示例包里的 `url` 换成你真实的源 Worker 地址。）
+
+---
+
+## 6. 更新
+
+- **只改某几个源**：直接改对应源 Worker 代码重新部署，壳不用动（如果改了 `manifest` 字段，进壳「换源」里刷新或调用 `/api/sources/refresh`）。
+- **改壳/前端**：修改 `shell/` 下文件 → `node build.mjs` → 重新部署 Pages。
+- **源增删（远程源）**：页面「＋ 导入源」/ `✕` 移除，无需重新部署壳；数据在 KV `sources_state` 里。
+- **增加内置源（可选）**：把源文件放进 `sources/<id>.js`，在 `sources/index.json` 的 `sources` 数组加 `{ "id": "<id>" }`，`node build.mjs` 后重新部署 Pages。
+
+---
+
+## 7. 排错清单
+
+| 现象 | 原因与处理 |
+| --- | --- |
+| 打开首页只有引导页 | 正常，空壳还没有源。导入一个源 Worker 即可；见第 5 节。 |
+| 导入后过一阵/重新部署/换设备就没了 | 没绑 KV。检查 `/health` 的 `kv` 是否为 `true`；绑定变量名必须是 `SOURCES` 并在 Deployments 里 Retry。 |
+| `/health` 中 `kv:false` | KV 变量名写错、绑定在错误项目、或绑定后没有重新部署。 |
+| 导入提示 `.js` 不能直接当源地址 | 先把源文件整份部署为 Worker，再填 Worker 根地址。 |
+| 导入提示「未能读取源清单」 | 源 Worker 未部署成功、地址填错、或源 `fetch` 未处理 `/source.json`。先用浏览器直接访问 `<地址>/source.json` 验证。 |
+| 导入提示「源清单 id 不合法」 | `manifest.id` 需 2–24 位小写字母、数字、`-`、`_`，字母或数字开头。 |
+| 导入提示「与内置源 id 冲突」 | 该 id 已被壳的内置源占用；改源 `manifest.id` 重新部署。 |
+| 页面能打开但源列表/详情空白 | 看源 Worker 直连接口是否返回数据：`<源地址>/home`、`<源地址>/category?tid=duanju&pg=1&sort=hits&type=6`；再用 `source_check.mjs <源地址>` 定位失败项。 |
+| 图片不显示 | 源清单 `imgProxy` 指向的 `routes` 是否实现、是否列进 `manifest.routes`；远程源会走 `/s/<id>/img?url=...`。 |
+| 播放 404 / 黑屏 | 播放地址为源内相对路径时必须出现在 `manifest.routes`；m3u8 分片不能是裸相对路径，要改写成绝对 URL 或 `/proxy?url=...`；参考 `source_check.mjs` 的 WARN。 |
+| 视频跨域/防盗链失败 | 在源里用 `/proxy` 代理 m3u8、分片与 key，返回源内 `routes` 相对路径，由壳网关 `/s/<id>/proxy` 统一同源输出。 |
+| 导入报 401 / 需要管理口令 | 壳设置了 `ADMIN_TOKEN`；页面弹层底部填写口令，或接口加 `x-admin-token`。 |
+| 导入时报内网地址被拒 | 线上禁止导入内网/本机地址；本机调试可临时设 `ALLOW_PRIVATE_SOURCES=1`（测完删除）。 |
+| 源明明能访问但壳里报错 | 检查壳与源的 CORS：源响应需带 `Access-Control-Allow-Origin: *`（示例源自带）；检查源是否被 Cloudflare 限流。 |
+| 改了 `sources/demo.js` 但壳里没变 | 内置源需要重新 `node build.mjs` 并部署；远程源需要重新部署对应 Worker，并在壳里刷新/重新导入。 |
+
+---
+
+## 8. 部署后自检命令速查
+
+```bash
+node build.mjs
+node tools/source_check.mjs --file sources/demo.js
+node tools/source_check.mjs --file sources/tutorial.js
+
+SHELL=https://<your-shell>.pages.dev
+curl -s "$SHELL/health"
+curl -s "$SHELL/api/sources"
+curl -s "$SHELL/home?src=demo" | head -c 300
+curl -s "$SHELL/s/demo/source.json"
+```

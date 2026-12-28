@@ -1,0 +1,431 @@
+# 聚合影视 · 源开发流程（v2.0.0 壳源分离版）
+
+> 适用：给本仓库的「聚合影视 · 壳（juhe-shell）」开发一个新的远程数据源（一个源 = 一个独立 Cloudflare Worker 单文件 JS），部署后在壳里导入即可用。
+> 配套工具：`tools/source_check.mjs`（源自检脚本）；最小模板：`sources/demo.js`。
+
+---
+
+## 0. 总览
+
+```
+  浏览器
+    │  只访问壳域名 https://<你的壳域名>.pages.dev
+    ▼
+┌────────────────────────────── 壳（Pages _worker.js）──────────────────────────────┐
+│ /                 前端页面（把源清单注入页面）                                     │
+│ /api/sources/*    源管理：import / remove / refresh（存 KV 绑定 SOURCES）           │
+│ /s/<id>/<path>    源网关：把请求原样反代给远程源 Worker，并把返回里的             │
+│                   JSON 字符串 / m3u8 / 302 Location 中「指向该源 Worker 自身」的   │
+│                   地址改写成同源 /s/<id>/...（封面、播放、分片、key 全部同源）      │
+│ /category /detail /play /search /go/* ?src=<id>   标准数据接口，远程源自动反代    │
+└──────────────────────────────────────────────────────────────────────────────────┘
+    │  Cloudflare 边缘抓取（浏览器不直连源 Worker）
+    ▼
+┌──────────────────── 源 Worker（https://xxx.workers.dev）────────────────────┐
+│ GET /source.json   源清单 manifest（壳导入时读取并校验）                    │
+│ GET /health        {ok:true}                                                │
+│ GET /stats /home /category /detail /play /search /go/<id>.<集>.m3u8        │
+│ 自定义路由（manifest.routes 声明，如 /img、/proxy、/hg/proxy …）            │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+关键约定：
+
+- 源清单 `manifest.api = 1`，`manifest.id` 需匹配 `^[a-z0-9][a-z0-9_-]{1,23}$`。
+- 源文件 `sources/<id>.js` **本身就是完整 Worker 入口**（`export default { manifest, handlers, routes, fetch }`），不需要再构建，直接部署成 Worker。
+- 源里返回给前端的**自引用地址**（图片代理、代理播放地址、m3u8 分片/key、302 Location）写成绝对地址或带 `/` 的相对路径都行——壳会改写成 `/s/<id>/...`；但相对路径必须位于 `manifest.routes` 声明白名单内（否则壳不改写）。
+
+---
+
+## 1. 前置准备
+
+| 项 | 要求 |
+| --- | --- |
+| Node.js | 18+（建议 22，内置 fetch/Request/Response） |
+| Cloudflare 账号 | 免费版即可；部署 Worker 需要 `npx wrangler login` 或 Dashboard 手动创建 |
+| 代码位置 | 在 `聚合影视-空壳/` 或 `聚合影视-壳源分离/` 目录下操作，源文件放在 `sources/<id>.js` |
+| 模板 | 复制 `sources/demo.js` 改名开始改；参考现有源：`yeshe.js`（HTML 解析+自动寻址）、`cg51.js`（m3u8 代理+多线路）、`hsck.js`（多线路池） |
+
+---
+
+## 2. 第一步：分析目标站（取数设计）
+
+先只回答四个问题，写在纸面上再写代码：
+
+1. **列表从哪来**：分类页 URL 规律（如 `/filter/{type}-{sort}-{pg}.html`）或 JSON 接口；列表项在 HTML/JSON 里的字段 → 映射为 `vod_id / vod_name / vod_pic / vod_remarks`。
+2. **参数怎么映射**：壳前端只传 `type`、`sort`、`pg`、`tid`（固定 `duanju`）。把前端约定值映射到源站值，建议统一用旧版约定：`type` ∈ `6/3/4/1`、`sort` ∈ `hits/time/score`（`manifest.types` / `manifest.sorts` 声明给前端显示）。
+3. **详情怎么拿**：`id` 用什么（源站视频 id / 路径）；详情页里剧名、封面、简介、分集列表在哪；分集播放标识（`playId`）怎么拼。
+4. **播放怎么出**：`/play?id=<playId>` 最终要拿到 m3u8/直链。常见三种情况：
+   - 直链 m3u8 可直接播 → `url` 返回绝对地址即可；
+   - m3u8 需要特定 Referer/UA，或分片带鉴权/跨域 → 源里加代理路由，`url` 返回 `/proxy?url=<编码后的地址>`（需在 `routes` 里注册 `/proxy`），或直接返回 `/proxy?...` 形式的 m3u8 代理入口；
+   - m3u8 内容是 AES-128 加密、分片是相对路径 → 代理里把 m3u8 文本重写为「每行绝对 URL 或 `/proxy?url=...`」（参考 `sources/yeshe.js` 的 m3u8 重写、`sources/cg51.js` 的 `/cg51/proxy`）。
+
+其它要提前考虑的点：
+
+- **站点漂移**：源站域名经常换，参考 `yeshe.js` 的 `discoverOrigins + ensureOrigin + probeOrigin`（自动寻址 + 缓存 TTL + 失败换线）；多线路池参考 `hsck.js`。
+- **请求头**：源站通常校验 `User-Agent`、`Referer`；统一封装 `fetchText(url, ms, accept)`（超时用 `AbortSignal.timeout`）。
+- **编码**：HTML 实体（`&amp;`、`&#x...;`）与转义 `\/` 要处理；参考 `yeshe.js` 的 `decodeHtml / htmlText`。
+- **容错**：单个上游失败返回合理空数据或 502 JSON，不要让 Worker 抛未捕获异常（`__FETCH` 里统一 try/catch）。
+
+---
+
+## 3. 第二步：新建源文件 `sources/<id>.js`
+
+```bash
+# 在项目根目录执行
+cp sources/demo.js sources/mysrc.js
+```
+
+### 3.1 改 manifest
+
+```js
+const __MANIFEST = {
+  api: 1,
+  id: "mysrc",                 // 2-24 位小写字母/数字/-/_，不能与壳内置源 id 冲突
+  name: "我的源",              // ≤40 字
+  short: "我的",               // ≤8 字（换源按钮显示）
+  desc: "一句话描述",          // ≤140 字
+  version: "1.0.0",
+  author: "你的名字",
+  builtin: false,              // 远程源固定 false
+  imgProxy: "/img?url={url}",  // 图片回退代理模板；相对路径必须在 routes 里注册
+  routes: ["/img", "/proxy"],  // 源自己的专属路由（必须以 / 开头）
+  types:  [ { v: "6", label: "全部" }, { v: "1", label: "短剧" } ],
+  sorts:  [ { v: "hits", label: "最热" }, { v: "time", label: "最新" } ],
+  ranks:  [ { v: "hits", label: "热榜", tip: "按热度排序" } ],
+  secs:   [                        // 首页栏目：key 只能 hot / fresh / top（前端按这三个 key 取数）
+    { key: "hot",   title: "热播", sort: "hits", type: "6" },
+    { key: "fresh", title: "最新", sort: "time", type: "6" },
+    { key: "top",   title: "短剧", sort: "hits", type: "1" },
+  ],
+};
+```
+
+壳会对清单做默认值兜底（`normalizeManifest`）：`imgProxy` 缺省 `/proxy?url={url}`；`routes` 只保留以 `/` 开头的项；`types/sorts/ranks/secs` 空则回退默认项。字段超长会被截断，`id` 不合法会直接导入失败。
+
+### 3.2 四个固定工具函数（照抄 demo）
+
+```js
+function __JSON(data, status) {
+  return new Response(JSON.stringify(data), {
+    status: status || 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" },
+  });
+}
+function timeoutSignal(ms) { return AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined; }
+function absUrl(u, origin) { try { return new URL(u, origin).href; } catch (e) { return u || ""; } }
+function decodeHtml(s) { return String(s || "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
+```
+
+---
+
+## 4. 第三步：实现标准接口（`__HANDLERS`）
+
+所有 handler 签名统一：`async (url, env, ctx) => Response`，`url` 是 `URL` 对象（`url.searchParams.get(...)` 取参）。**每个接口都必须带回 CORS 头**（用 `__JSON`）。
+
+| 接口 | 前端/壳怎么调 | 必须返回（示例） | 说明 |
+| --- | --- | --- | --- |
+| `GET /source.json`（或 `/manifest.json`、`/manifest`、`/`） | 壳导入时拉清单 | `__MANIFEST` 本体 | 必须存在，壳优先读 `/source.json` |
+| `GET /health` | 监控/自检 | `{ ok:true, id, version, time }` | 200 |
+| `OPTIONS *` | 预检 | 204/200 + `Access-Control-Allow-Origin: *` | `__FETCH` 最前面处理 |
+| `GET /stats` | 自检/调试 | `{ total, pages }` | 可选但建议实现 |
+| `GET /home` | 协议要求（自检/兼容） | `{ hot:[], fresh:[], top:[], page, pagecount, total, top_cats }` | ⚠️ 前端首页实际**不调用 `/home`**，而是按 `manifest.secs` 的每一项调用 `/category`（见下行） |
+| `GET /category?tid=duanju&pg=1&sort=hits&type=6` | 前端首页三栏 + 分类页 + 榜单页 | `{ list:[卡片…], page, pagecount, total, top? }` | **最重要的列表接口**；`sort/type` 原样透传，源自己映射；`list` 卡片至少包含 `vod_id, vod_name, vod_pic`（另建议 `vod_remarks, vod_type, type_name, vod_time/vod_update_time`） |
+| `GET /detail?id=<vod_id>` | 前端详情页 / 推荐页连刷 | `{ list:[ { vod_id, vod_name, vod_pic, vod_content, vod_remarks, vod_year, vod_area, vod_actor, vod_director, vod_play_from, vod_play_url, episodes?, startIndex } ] }` | **`vod_play_url` 是选集唯一来源**：`"第1集$playId1#第2集$playId2"`（`#` 分集，`$` 前是显示名、后是 `playId`；`playId` 内不要出现 `#` 和 `$`） |
+| `GET /play?id=<playId>` | 前端播放时 | `{ url, episodes?, header?, playId?, id?, ep? }` | `url` 必须非空：m3u8/直链绝对地址，或指向自己路由的相对地址（如 `/proxy?url=...`，须在 `routes` 里） |
+| `GET /search?wd=<关键词>&pg=1` | 前端搜索 | `{ list:[卡片…], page, pagecount, total }` | 无结果返回 `list: []` 即可 |
+| `GET /go/<playId>.m3u8`（壳透传原始 `/go/...` 路径） | 宿主桥接播放（App 内嵌 WebView） | 302 → 真实播放地址（`Location`），或直接返回 m3u8 | 壳会把指向源 Worker 自身的 Location 改写成 `/s/<id>/...`；网页播放器走 `/play`，此接口做上更完整 |
+
+### 4.1 推荐响应结构（照抄改字段）
+
+```js
+const __HANDLERS = {
+  stats: async () => __JSON({ total: 0, pages: 1 }),
+
+  home: async (url, env, ctx) => {
+    // 可直接复用 category 的结果组装 hot/fresh/top；前端首页实际按 secs 调 /category
+    const hot = [];
+    const fresh = [];
+    const top = [];
+    return __JSON({ hot, fresh, top, page: 1, pagecount: 1, total: hot.length, top_cats: [{ type_id: "duanju", type_name: "短剧" }] });
+  },
+
+  category: async (url, env, ctx) => {
+    const type = String(url.searchParams.get("type") || "6");
+    const sort = String(url.searchParams.get("sort") || "hits");
+    const pg = Math.max(1, parseInt(url.searchParams.get("pg") || "1", 10) || 1);
+    // TODO: 按 type/sort/pg 抓源站列表，映射成卡片
+    const list = [];
+    return __JSON({ list, page: pg, pagecount: 1, total: list.length, top: [{ type_id: "duanju", type_name: "短剧" }] });
+  },
+
+  detail: async (url, env, ctx) => {
+    const id = String(url.searchParams.get("id") || "");
+    // TODO: 抓详情页，得到标题/封面/简介/分集
+    const episodes = []; // [{ name: "第1集", playId: "vid.1" }]
+    const vod_play_url = episodes.map(e => e.name + "$" + e.playId).join("#");
+    return __JSON({ list: [{ vod_id: id, vod_name: "", vod_pic: "", vod_content: "", vod_play_url, episodes, startIndex: 0 }], hot: [] });
+  },
+
+  play: async (url, env, ctx) => {
+    const playId = String(url.searchParams.get("id") || "");
+    // TODO: 由 playId 解析真实播放地址；需要代理时返回 "/proxy?url=" + encodeURIComponent(realUrl)
+    const realUrl = "";
+    return __JSON({ playId, url: realUrl, header: {} });
+  },
+
+  search: async (url, env, ctx) => {
+    const wd = String(url.searchParams.get("wd") || "").trim();
+    const pg = Math.max(1, parseInt(url.searchParams.get("pg") || "1", 10) || 1);
+    // TODO: 源站搜索，映射卡片
+    return __JSON({ list: [], page: pg, pagecount: 1, total: 0 });
+  },
+
+  go: async (url, env, ctx) => {
+    // 由 url.pathname 里的 playId 解析真实地址
+    return new Response(null, { status: 302, headers: { Location: "", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
+  },
+};
+```
+
+> 说明：上面 `/home` 只是为了骨架完整，实际写成调用 `category` 或直接组装 `{hot,fresh,top}` 都行（`secs` 里的 sort/type 组合有三组时，最好返回三组对应数据）。
+
+---
+
+## 5. 第四步：实现代理路由（`__ROUTES`）
+
+`__ROUTES` 是 `{ "/路径": async (url, env, ctx) => Response }`；`manifest.routes` 里要列出所有自定义路径，否则壳网关不会把 JSON 里的相对路径改写成 `/s/<id>/...`。
+
+### 5.1 图片代理（必需，供 `imgProxy` 使用）
+
+```js
+const __ROUTES = {
+  "/img": async (url, env, ctx) => {
+    const target = url.searchParams.get("url") || "";
+    if (!/^https?:\/\//i.test(target)) return new Response("", { status: 400 });
+    const r = await fetch(target, {
+      headers: { "User-Agent": UA, "Referer": new URL(target).origin + "/" },
+      signal: timeoutSignal(12000),
+    });
+    if (!r.ok) return new Response("", { status: r.status });
+    return new Response(r.body, {
+      status: 200,
+      headers: {
+        "Content-Type": r.headers.get("content-type") || "image/jpeg",
+        "Cache-Control": "public, max-age=86400",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  },
+};
+```
+
+- 前端图片加载失败时会自动回退到 `manifest.imgProxy`（`{url}` 占位符替换为 encodeURIComponent 后的原图 URL）；远程源的 `imgProxy` 壳会自动加上 `/s/<id>` 前缀。
+- `data:` 图片原样返回（见 `demo.js` 的 `/img`）。
+
+### 5.2 播放代理（m3u8/分片/密钥）
+
+两种常见实现，按源站情况选：
+
+**A. 只代理原始流（最简单）**：`play` 返回绝对播放地址；若源站有防盗链，则 `play` 返回 `/proxy?url=<encodeURIComponent(真实m3u8)>`，`/proxy` 直接 `fetch` 目标返回（保留 Range 支持分片）：
+
+```js
+"/proxy": async (url, env, ctx) => {
+  const target = url.searchParams.get("url") || "";
+  if (!/^https?:\/\//i.test(target)) return new Response("Bad url", { status: 400 });
+  const r = await fetch(target, { headers: { "User-Agent": UA, "Referer": new URL(target).origin + "/" }, redirect: "follow", signal: timeoutSignal(20000) });
+  const h = new Headers();
+  const ct = r.headers.get("content-type") || "";
+  if (ct) h.set("Content-Type", ct);
+  h.set("Access-Control-Allow-Origin", "*");
+  h.set("Cache-Control", "no-store");
+  return new Response(r.body, { status: r.status, headers: h });
+},
+```
+
+**B. 代理并改写 m3u8（m3u8 含 AES key / 分片相对路径 / 分片也要走源 Worker 时）**：像 `yeshe.js` 那样，在 `/proxy` 里取到 m3u8 文本后逐行改写：
+- 分片行 → 绝对 URL 或 `/proxy?url=<encodeURIComponent(abs)>`；
+- `#EXT-X-KEY` 的 `URI="..."` → 同样改写成绝对/代理地址；
+- 这样经壳网关时所有行都是源 Worker 自身域名或 routes 路径，壳再统一改写成 `/s/<id>/...`，浏览器全程同源。
+
+**壳网关改写规则（写源时按这个对齐）**：
+- 只要字符串以 `entry.url` 或同源 origin 开头（如 `https://xxx.workers.dev/...`），壳就把它替换成 `/s/<id>/...`；
+- 以 `/` 开头且在 `manifest.routes` 白名单内的路径，壳也加上 `/s/<id>` 前缀；
+- m3u8 文本：整段替换源 Worker origin，并处理以 `/` 开头且在 routes 内的行与 `URI="/..."`；
+- 302 Location：指向源 Worker 自身或同源路径的也会被改写；
+- 其它外部域名（例如图片 CDN、第三方视频 CDN）保持不变，浏览器直连。
+
+---
+
+## 6. 第五步：本地自检与联调
+
+### 6.1 直接跑源文件自检（无需部署）
+
+```bash
+# 在项目根目录（sources/ 的上一级）
+node tools/source_check.mjs --file sources/mysrc.js
+```
+
+它会起一个临时本地 HTTP 服务加载源文件，逐项检查：`/source.json` 清单合法性（id/api/字段长度/routes 与 imgProxy 一致性/secs key）、OPTIONS CORS、`/health`、`/stats`、`/home`、`/category`（含换 type/sort 重试取到第一条卡片）、`/detail`（vod_play_url 能否解析出选集）、`/play`（url 形态、m3u8 是否可访问、m3u8 分片/key 是否相对路径）、`/search`、`/go`。最后输出 `通过 / 警告 / 失败` 统计，有失败时退出码 1。
+
+### 6.2 检查已部署的源 Worker
+
+```bash
+node tools/source_check.mjs https://juhe-src-mysrc.你的子域.workers.dev
+```
+
+> 若本机网络被 DNS 污染打不开 `workers.dev`，脚本会报 fetch failed；可在能访问的机器/线上用，或只跑 `--file` 自检后直接在壳里验证。
+
+### 6.3 wrangler 本地预览（可选）
+
+```bash
+cp sources/mysrc.js worker.js
+npx wrangler dev worker.js --port 8787
+# 另开终端
+curl http://127.0.0.1:8787/source.json
+curl "http://127.0.0.1:8787/category?type=6&sort=hits&pg=1"
+```
+
+### 6.4 与壳本机联调（可选）
+
+壳默认拒绝导入本机/内网地址；本机调试时给壳加环境变量 `ALLOW_PRIVATE_SOURCES=1`（仅本机，线上别开），然后导入 `http://127.0.0.1:8787`（前端页面导入时可能被浏览器/网络限制，建议直接用接口）：
+
+```bash
+curl -X POST http://127.0.0.1:8788/api/sources/import \
+  -H 'Content-Type: application/json' -d '{"url":"http://127.0.0.1:7878"}'
+```
+
+---
+
+## 7. 第六步：部署为独立源 Worker
+
+### 方式 A：wrangler 命令行（推荐）
+
+新建一个部署目录（例如 `out/deploy_src_mysrc/`）：
+
+```toml
+# wrangler.toml
+name = "juhe-src-mysrc"
+main = "worker.js"
+compatibility_date = "2026-12-28"
+workers_dev = true
+```
+
+```bash
+cp sources/mysrc.js worker.js
+npx wrangler deploy
+# 得到：https://juhe-src-mysrc.<你的子域>.workers.dev
+```
+
+### 方式 B：Cloudflare Dashboard 手动
+
+Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js` **整份**粘贴进去 → 部署 → 记下 `https://xxx.workers.dev`。
+（不需要改任何 import/export；文件末尾已包含 `export default { manifest, handlers, routes, fetch }`。）
+
+### 部署后验证
+
+- 浏览器或 `curl` 打开 `https://<worker>/source.json` 应返回清单 JSON；
+- `https://<worker>/health` 返回 `{"ok":true,...}`；
+- 若是多源项目，注意每个源用不同的 Worker `name`，`manifest.id` 也不能重复（壳里同 id 会覆盖导入）。
+
+---
+
+## 8. 第七步：导入壳并验证全链路
+
+### 页面操作
+
+1. 打开壳（如 https://<你的壳域名>.pages.dev）→ 顶栏「换源」→「＋ 导入源」→ 粘贴源 Worker 地址 → 导入。
+2. 导入成功会自动切到新源并出现「导入」徽标；点开任意卡片应能进详情、选集、播放。
+3. 长期保存依赖壳绑定 KV：变量名 `SOURCES`（这个空壳已绑定 `juhe-sources`）。
+
+### 接口操作（等价）
+
+```bash
+# 导入（同 id 再次导入 = 更新清单与地址）
+curl -X POST https://<你的壳域名>.pages.dev/api/sources/import \
+  -H 'Content-Type: application/json' -d '{"url":"https://juhe-src-mysrc.xxx.workers.dev"}'
+
+# 查看已导入源（含改写后的 imgProxy 等）
+curl https://<你的壳域名>.pages.dev/api/sources
+
+# 源更新后刷新所有导入源的清单（重新拉取 /source.json）
+curl -X POST https://<你的壳域名>.pages.dev/api/sources/refresh \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 移除
+curl -X POST https://<你的壳域名>.pages.dev/api/sources/remove \
+  -H 'Content-Type: application/json' -d '{"id":"mysrc"}'
+```
+
+### 全链路验证（把 `mysrc` 换成你的 id）
+
+```bash
+# 1) 列表
+curl "https://<你的壳域名>.pages.dev/category?src=mysrc&tid=duanju&pg=1&sort=hits&type=6"
+# 2) 详情（用上面的 vod_id）
+curl "https://<你的壳域名>.pages.dev/detail?src=mysrc&id=<vod_id>"
+# 3) 播放（用 vod_play_url 里第一条 playId）
+curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
+# 4) 拿返回的 url：应已被改写成 /s/mysrc/... 形式（若源返回的是自身 Worker 地址/相对路由）
+# 5) 取 m3u8 并抽查首条分片、若有 AES 则抽查 key URI，都应返回 200
+```
+
+导入后壳的 `/api/sources` 里该源 `imgProxy` 应形如 `/s/mysrc/img?url={url}`（源里写的是 `/img?url={url}` 时）。
+
+---
+
+## 9. 第八步：迭代、更新与删除
+
+| 改了什么 | 需要做什么 |
+| --- | --- |
+| 只改 handler 逻辑 / 代理逻辑 / 解析规则 | 重新 `npx wrangler deploy` 即可，壳里的源清单没变，马上生效 |
+| 改了 `manifest`（name/short/types/sorts/ranks/secs/imgProxy/routes） | 重新部署源 Worker 后，在壳里执行 `POST /api/sources/refresh`（或重新导入同地址/同 id，或在换源列表重导），否则壳 KV 里仍是旧清单 |
+| 改了 `manifest.id` | 视为新源：导入新地址；旧 id 条目在壳里点 ✕ 删掉 |
+| 源 Worker 换了域名 | 在壳里删除旧条目后重新导入新地址（或重导覆盖同 id） |
+| 不再使用 | 壳「换源」列表该源右侧 `✕`，或 `POST /api/sources/remove {"id":"..."}` |
+
+> 壳的 KV（key `sources_state`）只保存源地址与清单快照，不保存源数据；真实数据每次由远程 Worker 实时/缓存返回。
+
+---
+
+## 10. 现有 7 个源可参考的模式
+
+| 源文件 | 类型 | 可借鉴的做法 |
+| --- | --- | --- |
+| `sources/demo.js` | 最小模板 | 零依赖、全部接口、`/img` data: 图片、`/go` 302 |
+| `sources/yeshe.js` | HTML 站解析 | 自动寻址（`discoverOrigins/ensureOrigin`）、HTML 解析、m3u8 重写 |
+| `sources/huangguo.js` | 接口+代理 | `/hg/proxy` 转发 m3u8/分片/key，保留原始流 |
+| `sources/ai.js` | 加密接口 | `/ai/img`、`/ai/play.m3u8?d=`、`/ai/key`、`/ai/seg` 全链路同源代理 |
+| `sources/hsck.js` | 多线路池 | 线路失败自动切换、缓存线路、302/代理 |
+| `sources/cg51.js` | 动态线路 | 远程获取最新线路、`/cg51/proxy` 与 `/cg51/img` |
+| `sources/hlbdy.js` / `sources/mrds.js` | 图集/专栏类 | 详情接口保留 `vod_play_url`（可能为占位单集）确保前端不报错 |
+
+---
+
+## 11. 常见报错与排查
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| 导入报「未能读取源清单（https://.../source.json）」 | Worker 未部署好、`fetch` 没处理 `/source.json`、路径/地址错、或源站被 Cloudflare 拦截；先在浏览器直接打开 `<worker>/source.json` 验证 |
+| 导入报「源清单 id 不合法」 | `manifest.id` 不是 2–24 位小写字母/数字/`-`/`_`，改后重新部署再导入 |
+| 导入报「这是源包代码文件（.js）」 | 不能填 `.js` 地址；把 `sources/<id>.js` 部署成 Worker 后填 Worker 根地址 |
+| 导入成功但首页空白/无内容 | `manifest.secs` 的 `key` 不是 `hot/fresh/top`，或 `/category` 对 `sort/type` 映射后返回空；先单独调 `/category?type=6&sort=hits&pg=1` |
+| 首页有内容但详情无选集 | `detail.list[0].vod_play_url` 缺失或格式不对（必须 `名称$playId#名称$playId`） |
+| 点击播放无反应/一直加载 | `/play` 返回的 `url` 为空或 404；若返回 `/proxy?...`，检查 `routes` 是否包含 `/proxy`、`/proxy` 是否实现 |
+| 封面裂图 | 源返回的 `vod_pic` 外链在浏览器被拦：把 `imgProxy` 指向已实现的 `/img?url={url}` 路由（并加入 `routes`），前端加载失败会自动改走图片代理 |
+| 网页播放 403 / 分片 404 | 源站校验 Referer/UA；或 m3u8 内分片/key 是相对路径未改写；在源内统一代理并改写为绝对 URL 或 `/proxy?url=...` |
+| 浏览器能开壳但播放/封面请求 workers.dev 失败 | 源返回了指向自身 Worker 的绝对地址且壳没改写到：确认源返回的地址前缀等于壳保存的源地址 origin；或直接在源里返回 `/proxy?...` 相对路由（需在 `routes` 中） |
+| 改了 manifest 壳里没变化 | 壳 KV 缓存了导入时的清单快照：`POST /api/sources/refresh` 或删掉重导 |
+| 重启壳后导入源消失 | 壳没绑 KV（`/health` 里 `"kv":false`）：绑定 KV 变量名 `SOURCES` 后重新部署，再导入一次 |
+
+---
+
+## 12. 发布前验收清单
+
+- [ ] `node tools/source_check.mjs --file sources/<id>.js` 无 FAIL（WARN 已逐条确认）
+- [ ] `GET /source.json`、`GET /health`、`OPTIONS` 正常，`/health` 返回 `ok:true`
+- [ ] `/category` 三种 `sort` × 至少一个 `type` 有数据或合理空列表，卡片字段齐全
+- [ ] `/detail` 的 `vod_play_url` 能解析出分集，`/play` 返回的 `url` 可拉到 m3u8
+- [ ] m3u8 内分片与 AES key（若有）经壳 `/s/<id>/...` 取回 200 且 `Content-Type` 合理
+- [ ] 在壳里导入成功，换源列表出现该源，实际点播可播放
+- [ ] 壳 `/health` 的 `kv:true`，刷新页面/重新部署后源仍在（KV 持久化生效）

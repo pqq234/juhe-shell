@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "name": "示例订阅合集",
+  "sources": [
+    "https://请替换为第一个源-worker地址.workers.dev",
+    {
+      "url": "https://请替换为第二个源-worker地址.workers.dev",
+      "name": "第二个源",
+      "short": "源二"
+    }
+  ]
+}

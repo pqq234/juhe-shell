@@ -1,0 +1,7 @@
+{
+  "api": 1,
+  "url": "https://请替换为你的源-worker地址.workers.dev",
+  "name": "我的远程源",
+  "short": "远程",
+  "desc": "单源描述包示例：导入后以本文件的 name/short 覆盖远程清单里的显示名，其余字段用远程 /source.json 的"
+}
