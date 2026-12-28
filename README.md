@@ -158,6 +158,56 @@ curl -X POST "$SHELL/api/sources/remove"  -H 'content-type: application/json' -d
 
 ---
 
+## 不绑定 KV 会怎样？
+
+不绑定 KV 时壳**仍然能正常导入、切换、播放源**，但导入列表只保存在当前 Worker 实例的内存里，属于一次性状态，不能长期保存。
+
+**具体表现**
+
+- 导入接口会返回 `"store": "memory"`（绑了 KV 时是 `"store": "kv"`），并在 `notice` 里提示重启或换节点会丢失。
+- 当前实例存活期间：换源、首页、分类、详情、播放、搜索都正常。
+- 一旦发生下面任一情况，内存里的导入记录就没了，壳回到空壳引导页（或只剩内置源 / `SOURCE_PACKS` 预置源）：
+  - Pages 重新部署（Retry deployment、重新上传）或 Worker 重新部署
+  - 实例闲置被回收后冷启动
+  - 请求被调度到另一个边缘节点/另一个实例（可能出现刷新一下有源、再刷新又变空壳）
+  - 同一账号下多个访问地域/多个实例之间，各自看到的内存状态也不一致
+- 浏览器本地只记住“上次选中哪个源 id”等页面状态，不保存源列表，恢复不了；需要重新导入。
+- 已部署的远程源 Worker 本身不受影响，源还在线，只是壳忘了它。
+- 内置源（`sources/index.json` 打包进 `_worker.js`）和 `SOURCE_PACKS` 环境变量预置源不依赖 KV，不受影响。
+
+**怎么确认有没有绑 KV**
+
+访问下面任一地址，看返回里的 `kv` 字段：
+
+```bash
+curl https://<your-shell>.pages.dev/health
+# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":true}
+
+curl https://<your-shell>.pages.dev/api/sources
+# {"api":1,"list":[...],"default":"...","kv":true,"packs":false,"hasToken":false}
+```
+
+- `"kv": true`：已绑定，导入源长期保存。
+- `"kv": false`：没绑定或绑定后没有重新部署，当前只是内存临时保存。
+
+**绑定方法**
+
+1. Cloudflare Dashboard → Workers & Pages → 你的 Pages 项目 → **Settings → Bindings → 添加 → KV namespace**。
+2. 变量名必须填 **`SOURCES`**（大小写完全一致），KV namespace 新建或选择已有。
+3. 保存后到 **Deployments** 里 Retry 一次部署（或重新上传一次），再访问 `/health` 确认 `"kv":true`。
+4. 重新导入一次源，之后导入/移除会写入 KV 的 `sources_state` 键，重新部署和换节点都不会丢。
+
+> 如果是把 `_worker.js` 当普通 Worker 部署，则在 Worker 的 **Settings → Bindings** 里添加 KV namespace，变量名同样是 `SOURCES`，保存后重新部署。
+> KV 免费额度：读 10 万次/天、写/删 1000 次/天、存储 1 GB。壳每次接口/网关请求读一次 KV，个人自用完全够用；导入/移除才写入，几乎不消耗写额度。
+
+**实在不想绑 KV 的替代方案**
+
+- 用环境变量 `SOURCE_PACKS` 预置源地址（改配置即生效，页面不可移除）。
+- 把源内置进壳（见下一节的「内置源」）。
+- 以上都不适合“在页面里随时增删源”的场景；要保留页面导入的源，还是绑定 `SOURCES` KV。
+
+---
+
 ## 源管理 API
 
 | 方法 | 路径 | 说明 |
@@ -206,18 +256,87 @@ node tools/source_check.mjs --file sources/mysrc.js
 - 零基础教程：[docs/source-tutorial.md](docs/source-tutorial.md)
 - 部署说明：[docs/deploy.md](docs/deploy.md)
 
-### 可选：把源打回「内置」
+---
 
-编辑 `sources/index.json`：
+## 内置源（可选）：把源打进 `_worker.js`
+
+内置源会直接打包进壳的 `_worker.js` 一起部署：不需要 KV、不依赖远程源 Worker、不会因重启或换节点丢失，但每次增删或修改源都要重新 `node build.mjs` 并重新部署壳。默认 `sources/index.json` 是空数组，即空壳。
+
+### 1. 准备源文件
+
+把符合源协议（`export default { manifest, handlers, routes, fetch }`）的源文件放到 `sources/` 下，文件名就是 `<id>.js`：
+
+```bash
+# 可以直接复制仓库自带的示例源，或换成你自己的远程源文件
+cp sources/demo.js sources/mysrc.js
+# 修改 sources/mysrc.js 里的 manifest.id / name / short / types / sorts / ranks / secs 与 handlers 取数逻辑
+node tools/source_check.mjs --file sources/mysrc.js
+```
+
+要求：
+
+- `manifest.id` 必须符合 `^[a-z0-9][a-z0-9_-]{1,23}$`，建议与文件名 `<id>.js` 保持一致。
+- 多个内置源的 `manifest.id` 不能重复；内置源 id 被占用后，远程导入同 id 的源会被拒绝（提示「与内置源 id 冲突」）。
+- 源文件里不要写个人域名、Token 等敏感信息；`.js` 源会随 `_worker.js` 一起进入公开静态文件。
+
+### 2. 写入 `sources/index.json`
+
+在 `sources` 数组里登记要打包的源 id（只需要 `id`，`build.mjs` 会读取 `sources/<id>.js`）：
 
 ```json
 {
   "api": 1,
-  "sources": [{ "id": "demo" }, { "id": "mysrc" }]
+  "sources": [
+    { "id": "demo" },
+    { "id": "tutorial" },
+    { "id": "mysrc" }
+  ]
 }
 ```
 
-然后 `node build.mjs` 生成含内置源的 `_worker.js` 并重新部署。`sources/index.json` 为空数组时就是空壳。
+- 想要空壳：把 `sources` 改成 `[]`。
+- 想删掉某个内置源：从数组里删掉对应 `{ "id": "..." }`，然后重新构建、部署。
+
+### 3. 构建 `_worker.js`
+
+```bash
+node build.mjs
+# 或 npm run build
+# [build] _worker.js 已生成：472.0 KB，内置源 3 个（demo、tutorial、mysrc）
+# 空数组时为：[build] sources/index.json 为空 → 生成空壳（0 个内置源）
+```
+
+`_worker.js` 生成在项目根目录，属于构建产物，已在 `.gitignore` 忽略，不要提交到仓库。
+
+### 4. 重新部署
+
+- **Pages 直接上传**：上传包含 `_worker.js` 和 `index.html` 的整个文件夹（不要只拖单个 `.js` 文件）。
+- **wrangler**：`npx wrangler pages deploy . --project-name=juhe-shell`
+- **普通 Worker 方式**：把生成的 `_worker.js` 整份粘贴到 Worker 编辑器入口文件并部署。
+
+### 5. 验证
+
+```bash
+curl https://<your-shell>.pages.dev/health
+# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":3,"kv":true}
+
+curl https://<your-shell>.pages.dev/api/sources
+# list 中内置源带 "builtin": true
+
+curl -X POST https://<your-shell>.pages.dev/api/sources/remove \
+  -H 'content-type: application/json' -d '{"id":"mysrc"}'
+# 内置源不可通过接口或页面移除，只能改 sources/index.json 后重新构建
+```
+
+### 6. 内置源、远程源、`SOURCE_PACKS` 怎么选
+
+| 方式 | 存在哪 | 增删是否要重新部署壳 | 适合场景 |
+| --- | --- | --- | --- |
+| 内置源（`sources/index.json`） | `_worker.js` 文件内 | 要，改完 `node build.mjs` 并重新部署 | 固定不变的源、不想绑 KV、想开箱即用 |
+| 远程源（页面导入 + KV `SOURCES`） | KV `sources_state` | 不用，页面或接口导入/移除即可 | 经常换源、多设备共用同一份源列表 |
+| `SOURCE_PACKS` 环境变量 | Cloudflare 环境变量 | 要改环境变量（不必改代码） | 预置固定源、不希望被页面误删 |
+
+> 内置源的自定义 `routes`（如 `/img`、`/proxy`）由壳在根路径按清单注册，浏览路径是 `https://<壳>/img` 而不是 `/s/<id>/img`；远程源的同一路由走 `/s/<id>/img` 同源网关。更多细节见 [docs/deploy.md](docs/deploy.md) 与 [docs/architecture.md](docs/architecture.md)。
 
 ---
 
@@ -237,7 +356,7 @@ node tools/source_check.mjs --file sources/mysrc.js
 ## 常见问题
 
 **导入后过一阵或重新部署就没了？**
-没绑 KV。按「快速开始 · 第 2 步」绑定 `SOURCES` 后再导入一次。
+没绑 KV。原因与绑定方法见 [不绑定 KV 会怎样？](#不绑定-kv-会怎样)，按里面的步骤绑定 `SOURCES` 后再导入一次。
 
 **`/health` 显示 `kv:false`？**
 KV 绑定变量名必须是 `SOURCES`，保存后要 Retry 一次部署才生效。
