@@ -7,6 +7,17 @@
 
 ---
 
+## 在线预览（先看效果）
+
+不用部署，直接打开就能看：
+
+- **GitHub Pages 在线版**：<https://pqq234.github.io/juhe-shell/preview.html>（根地址 <https://pqq234.github.io/juhe-shell/> 会自动跳转）
+- **仓库内单文件**：[docs/preview.html](docs/preview.html)，下载后双击也能离线打开
+
+预览内嵌了完整壳前端和 `demo` 示例源，可以实际操作：空壳导入源、换源、移除源回空壳、重新导入、首页 / 分类 / 详情 / 搜索、竖屏播放（播放统一走公开测试流）。页面里的源列表状态存在浏览器 `localStorage`，仅用于演示，不代表线上 KV 行为。
+
+---
+
 ## 特性
 
 - **空壳，0 内置源**：默认打包产物不含任何源；首次打开是引导页「还没有数据源」，导入源后才加载内容。
@@ -64,6 +75,8 @@ juhe-shell/
 ├─ tools/
 │  └─ source_check.mjs         源自检脚本（--file 本地检查 / 直接检查远程 Worker）
 ├─ docs/
+│  ├─ index.html               GitHub Pages 入口（跳转到 preview.html）
+│  ├─ preview.html             在线预览单文件（壳前端 + demo 示例源快照）
 │  ├─ architecture.md          架构与请求流程
 │  ├─ source-protocol.md       源协议 api=1 规范
 │  ├─ source-workflow.md       源开发流程（从 0 到上线）

@@ -2,6 +2,13 @@
 
 本项目遵循语义化版本（`MAJOR.MINOR.PATCH`），源协议版本独立记为 `manifest.api`。
 
+## 未发布
+
+- **文档 / 预览**
+  - 新增 `docs/preview.html`：空壳 + `demo` 示例源的单文件交互预览，可导入/移除/重新导入源、浏览首页/分类/详情与测试流播放。
+  - 新增 `docs/index.html` 跳转入口，通过 GitHub Pages 提供在线预览：<https://pqq234.github.io/juhe-shell/preview.html>。
+  - README 新增「在线预览」小节与目录说明。
+
 ## v2.0.0 — 2026-12-28
 
 首个公开版本：壳源分离框架。
