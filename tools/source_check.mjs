@@ -2,8 +2,9 @@
 /**
  * 聚合影视 · 远程源自检脚本（源协议 api=1）
  * ------------------------------------------------------------------
- * 用法一（检查已部署的源 Worker）：
- *   node tools/source_check.mjs https://your-source.workers.dev
+ * 用法一（检查已部署的源，Pages Functions / Worker 均可）：
+ *   node tools/source_check.mjs https://juhe-src-xxx.pages.dev
+ *   node tools/source_check.mjs https://your-source.<subdomain>.workers.dev
  * 用法二（本地起临时服务，检查 sources/<id>.js 源文件，不需要部署）：
  *   node tools/source_check.mjs --file sources/demo.js
  *

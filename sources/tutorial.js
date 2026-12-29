@@ -9,9 +9,12 @@
  *   ④ 资源代理层         __ROUTES：/img（封面回退代理）、/proxy（m3u8 + 分片 + key 代理）
  *   ⑤ Worker 入口        __FETCH：CORS、/source.json、/health、接口分发、404、统一异常
  *
- * 部署：整份复制为 worker.js + wrangler.toml（name/main/compatibility_date/workers_dev）后 wrangler deploy
+ * 部署（两种方案任选，效果等价，推荐方案 A）：
+ *   A. Pages Functions：整份复制为 dist/_worker.js + wrangler.toml（name/pages_build_output_dir）后
+ *      npx wrangler pages deploy；或文件夹只放 _worker.js 在控制台 Pages 拖拽上传
+ *   B. Worker：整份复制为 worker.js + wrangler.toml（name/main/compatibility_date/workers_dev）后 wrangler deploy
  * 自检：node tools/source_check.mjs --file sources/tutorial.js
- * 导入：壳里「换源 → ＋ 导入源」粘贴 Worker 地址
+ * 导入：壳里「换源 → ＋ 导入源」粘贴源根地址（pages.dev 或 workers.dev）
  */
 
 /* ========== 公共小工具 ========== */

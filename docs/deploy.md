@@ -1,6 +1,6 @@
 # 部署指南
 
-本文覆盖：构建壳、部署到 Cloudflare Pages、绑定 KV、部署源 Worker、导入与验证、更新与排错。
+本文覆盖：构建壳、部署到 Cloudflare Pages、绑定 KV、部署源（Pages Functions / Worker 两种方案）、导入与验证、更新与排错。
 
 ---
 
@@ -95,18 +95,41 @@ curl https://<your-shell>.pages.dev/health
 
 ---
 
-## 4. 部署源 Worker
+## 4. 部署源（两种方案）
 
-源就是一个独立 Worker。下面用示例源演示，自写源流程完全一样。
+源就是一个单文件 ES Module。下面用示例源演示，**两种方案任选其一，效果等价**：
 
-### 方式 A：Dashboard 粘贴（最快）
+- **方案 A：Pages Functions**（推荐）→ `https://juhe-src-<id>.pages.dev`（无需自备子域，国内一般可直连）
+- **方案 B：Worker** → `https://juhe-src-<id>.<你的子域>.workers.dev`
 
-1. Dashboard → **Workers & Pages → 创建 → Worker**，起名如 `juhe-src-demo`。
-2. 点「编辑代码」，删掉模板代码，把 `sources/demo.js` **整份**粘贴进去 → 部署。
-3. 打开 `https://juhe-src-demo.<你的子域>.workers.dev/source.json`，能看到 `{"api":1,"id":"demo",...}` 即成功。
-4. 打开 `/health` 应返回 `{"ok":true,"id":"demo",...}`。
+### 方案 A：Pages Functions（推荐）
 
-### 方式 B：wrangler 部署
+#### A-1：wrangler 命令
+
+```bash
+mkdir -p deploy_src_demo/dist && cp sources/demo.js deploy_src_demo/dist/_worker.js
+cat > deploy_src_demo/wrangler.toml <<'EOF'
+name = "juhe-src-demo"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-01-01"
+EOF
+npx wrangler pages project create juhe-src-demo --production-branch=main   # 仅首次
+cd deploy_src_demo && npx wrangler pages deploy --project-name=juhe-src-demo --branch=main --commit-dirty=true
+# 得到：https://juhe-src-demo.pages.dev
+```
+
+#### A-2：Dashboard 手动拖拽
+
+1. 本地准备一个只含 `_worker.js` 的文件夹 `juhe-src-demo/`：把 `sources/demo.js` 整份复制进去改名为 `_worker.js`（必须在文件夹根目录，不要套 `dist/`；文件夹或 zip 都可以）。
+2. Dashboard → **Workers & Pages → 创建 → Pages → 拖拽上传 / 上传资产（Direct Upload）**。
+3. 项目名填 `juhe-src-demo`，拖入文件夹 → **部署站点**。得到 `https://juhe-src-demo.pages.dev`。
+4. 以后更新：项目 → **创建新部署** → 选 Production → 重拖最新文件夹 → 保存并部署。
+
+> 控制台拖拽只支持 `_worker.js` 单文件，不支持 `functions/` 文件夹；Direct Upload 项目不能改成 Git 集成。
+
+### 方案 B：Worker
+
+#### B-1：wrangler 部署
 
 ```bash
 mkdir -p workers/demo && cp sources/demo.js workers/demo/worker.js
@@ -117,22 +140,36 @@ compatibility_date = "2026-01-01"
 workers_dev = true
 EOF
 cd workers/demo && npx wrangler deploy
+# 得到：https://juhe-src-demo.<你的子域>.workers.dev
 ```
 
-（`workers/` 可自行加入 `.gitignore` 或只保留源文件在 `sources/`，不必把临时目录提交进仓库。）
+#### B-2：Dashboard 粘贴
+
+1. Dashboard → **Workers & Pages → 创建 → Worker**，起名如 `juhe-src-demo`。
+2. 点「编辑代码」，删掉模板代码，把 `sources/demo.js` **整份**粘贴进去 → 部署。
+3. 地址为 `https://juhe-src-demo.<你的子域>.workers.dev`。
+
+（`deploy_src_demo/`、`workers/` 可自行加入 `.gitignore` 或只保留源文件在 `sources/`，不必把临时目录提交进仓库。）
+
+### 部署后验证
+
+- 打开 `https://<部署地址>/source.json`，能看到 `{"api":1,"id":"demo",...}` 即成功；
+- 打开 `https://<部署地址>/health` 应返回 `{"ok":true,"id":"demo",...}`；
+- 新建的 `*.pages.dev` 子域解析可能要等几分钟才在本地网络生效（公共 DNS 能解析即可）。
 
 ### 上线前自检
 
 ```bash
-node tools/source_check.mjs --file sources/demo.js            # 部署前本地自检
-node tools/source_check.mjs https://juhe-src-demo.<你的子域>.workers.dev  # 部署后线上自检
+node tools/source_check.mjs --file sources/demo.js           # 部署前本地自检
+node tools/source_check.mjs https://juhe-src-demo.pages.dev  # 方案 A 部署后线上自检
+node tools/source_check.mjs https://juhe-src-demo.<你的子域>.workers.dev  # 方案 B 部署后线上自检
 ```
 
 ---
 
 ## 5. 在壳里导入源
 
-页面方式：打开壳 → 点「＋ 导入源」→ 粘贴源 Worker 根地址（如 `https://juhe-src-demo.<你的子域>.workers.dev`）→ 点「导入源」。成功后自动切到新源，引导页消失；换源下拉里出现带「导入」徽标的源，右侧 `✕` 可移除。
+页面方式：打开壳 → 点「＋ 导入源」→ 粘贴源根地址（方案 A 形如 `https://juhe-src-demo.pages.dev`，方案 B 形如 `https://juhe-src-demo.<你的子域>.workers.dev`）→ 点「导入源」。成功后自动切到新源，引导页消失；换源下拉里出现带「导入」徽标的源，右侧 `✕` 可移除。
 
 接口方式：
 
@@ -142,7 +179,7 @@ TOKEN=你的ADMIN_TOKEN（未设置可去掉 -H）
 
 curl -X POST "$SHELL/api/sources/import" \
   -H 'content-type: application/json' -H "x-admin-token: $TOKEN" \
-  -d '{"url":"https://juhe-src-demo.<你的子域>.workers.dev"}'
+  -d '{"url":"https://juhe-src-demo.pages.dev"}'
 
 curl "$SHELL/api/sources"
 curl -X POST "$SHELL/api/sources/remove" -H 'content-type: application/json' -H "x-admin-token: $TOKEN" -d '{"id":"demo"}'
@@ -162,7 +199,7 @@ curl -X POST "$SHELL/api/sources/import" \
 
 ## 6. 更新
 
-- **只改某几个源**：直接改对应源 Worker 代码重新部署，壳不用动（如果改了 `manifest` 字段，进壳「换源」里刷新或调用 `/api/sources/refresh`）。
+- **只改某几个源**：按所用方案重新部署该源即可（方案 A：`wrangler pages deploy` 或控制台「创建新部署」重拖；方案 B：`wrangler deploy` 或控制台重部署），壳不用动（如果改了 `manifest` 字段，进壳「换源」里刷新或调用 `/api/sources/refresh`）。
 - **改壳/前端**：修改 `shell/` 下文件 → `node build.mjs` → 重新部署 Pages。
 - **源增删（远程源）**：页面「＋ 导入源」/ `✕` 移除，无需重新部署壳；数据在 KV `sources_state` 里。
 - **增加内置源（可选）**：把源文件放进 `sources/<id>.js`，在 `sources/index.json` 的 `sources` 数组加 `{ "id": "<id>" }`，`node build.mjs` 后重新部署 Pages。

@@ -5,6 +5,9 @@
 ## 未发布
 
 - **文档 / 预览**
+  - 源部署新增两种方案：方案 A = **Pages Functions**（`*.pages.dev`，推荐；含 `wrangler pages deploy` 命令版与控制台拖拽 `_worker.js` 手动版），方案 B = Worker（`*.workers.dev`）；同一份源文件两种方案等价，实测方案 A 的 pages.dev 地址国内一般可直连。
+  - `docs/source-workflow.md` 第 7 节、`docs/deploy.md` 第 4 节、`docs/source-tutorial.md`（第二课 / 第三课 / 4.7 / 4.8 / 第五课 / 速查卡 / 报错表）、`README.md` 快速开始同步改写，补充方案 A 常见问题。
+  - `sources/demo.js`、`sources/tutorial.js` 头部部署说明与 `tools/source_check.mjs` 用法注释同步支持 pages.dev / workers.dev。
   - 新增 `docs/preview.html`：空壳 + `demo` 示例源的单文件交互预览，可导入/移除/重新导入源、浏览首页/分类/详情与测试流播放。
   - 新增 `docs/index.html` 跳转入口，通过 GitHub Pages 提供在线预览：<https://pqq234.github.io/juhe-shell/preview.html>。
   - README 新增「在线预览」小节与目录说明。

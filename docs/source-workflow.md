@@ -1,6 +1,6 @@
 # 聚合影视 · 源开发流程（v2.0.0 壳源分离版）
 
-> 适用：给本仓库的「聚合影视 · 壳（juhe-shell）」开发一个新的远程数据源（一个源 = 一个独立 Cloudflare Worker 单文件 JS），部署后在壳里导入即可用。
+> 适用：给本仓库的「聚合影视 · 壳（juhe-shell）」开发一个新的远程数据源（一个源 = 一个单文件 ES Module JS，可部署为 Cloudflare Pages Functions 或 Worker），部署后在壳里导入即可用。
 > 配套工具：`tools/source_check.mjs`（源自检脚本）；最小模板：`sources/demo.js`。
 
 ---
@@ -21,7 +21,7 @@
 └──────────────────────────────────────────────────────────────────────────────────┘
     │  Cloudflare 边缘抓取（浏览器不直连源 Worker）
     ▼
-┌──────────────────── 源 Worker（https://xxx.workers.dev）────────────────────┐
+┌── 源（Worker：https://xxx.workers.dev / Pages：https://juhe-src-<id>.pages.dev）──┐
 │ GET /source.json   源清单 manifest（壳导入时读取并校验）                    │
 │ GET /health        {ok:true}                                                │
 │ GET /stats /home /category /detail /play /search /go/<id>.<集>.m3u8        │
@@ -32,7 +32,7 @@
 关键约定：
 
 - 源清单 `manifest.api = 1`，`manifest.id` 需匹配 `^[a-z0-9][a-z0-9_-]{1,23}$`。
-- 源文件 `sources/<id>.js` **本身就是完整 Worker 入口**（`export default { manifest, handlers, routes, fetch }`），不需要再构建，直接部署成 Worker。
+- 源文件 `sources/<id>.js` **本身就是完整入口**（`export default { manifest, handlers, routes, fetch }`），不需要再构建，直接部署成 Worker 或 Pages Functions（仓库提供两种部署方案，见第 7 节：方案 A = Pages Functions，方案 B = Worker）。
 - 源里返回给前端的**自引用地址**（图片代理、代理播放地址、m3u8 分片/key、302 Location）写成绝对地址或带 `/` 的相对路径都行——壳会改写成 `/s/<id>/...`；但相对路径必须位于 `manifest.routes` 声明白名单内（否则壳不改写）。
 
 ---
@@ -42,7 +42,7 @@
 | 项 | 要求 |
 | --- | --- |
 | Node.js | 18+（建议 22，内置 fetch/Request/Response） |
-| Cloudflare 账号 | 免费版即可；部署 Worker 需要 `npx wrangler login` 或 Dashboard 手动创建 |
+| Cloudflare 账号 | 免费版即可；部署源（Pages Functions 或 Worker）用 `npx wrangler login` 或 Dashboard 手动创建；仅用方案 A 手动拖拽时只需浏览器 |
 | 代码位置 | 在 `聚合影视-空壳/` 或 `聚合影视-壳源分离/` 目录下操作，源文件放在 `sources/<id>.js` |
 | 模板 | 复制 `sources/demo.js` 改名开始改；参考现有源：`yeshe.js`（HTML 解析+自动寻址）、`cg51.js`（m3u8 代理+多线路）、`hsck.js`（多线路池） |
 
@@ -268,13 +268,16 @@ node tools/source_check.mjs --file sources/mysrc.js
 
 它会起一个临时本地 HTTP 服务加载源文件，逐项检查：`/source.json` 清单合法性（id/api/字段长度/routes 与 imgProxy 一致性/secs key）、OPTIONS CORS、`/health`、`/stats`、`/home`、`/category`（含换 type/sort 重试取到第一条卡片）、`/detail`（vod_play_url 能否解析出选集）、`/play`（url 形态、m3u8 是否可访问、m3u8 分片/key 是否相对路径）、`/search`、`/go`。最后输出 `通过 / 警告 / 失败` 统计，有失败时退出码 1。
 
-### 6.2 检查已部署的源 Worker
+### 6.2 检查已部署的源（Pages / Worker 均可）
 
 ```bash
+# 方案 A（Pages）部署的地址
+node tools/source_check.mjs https://juhe-src-mysrc.pages.dev
+# 方案 B（Worker）部署的地址
 node tools/source_check.mjs https://juhe-src-mysrc.你的子域.workers.dev
 ```
 
-> 若本机网络被 DNS 污染打不开 `workers.dev`，脚本会报 fetch failed；可在能访问的机器/线上用，或只跑 `--file` 自检后直接在壳里验证。
+> 若本机网络被 DNS 污染打不开 `workers.dev`，脚本会报 fetch failed；可改用方案 A 的 `pages.dev` 地址、在能访问的机器/线上用，或只跑 `--file` 自检后直接在壳里验证。
 
 ### 6.3 wrangler 本地预览（可选）
 
@@ -297,11 +300,60 @@ curl -X POST http://127.0.0.1:8788/api/sources/import \
 
 ---
 
-## 7. 第六步：部署为独立源 Worker
+## 7. 第六步：部署为独立源（两种方案）
 
-### 方式 A：wrangler 命令行（推荐）
+源文件是 `export default { manifest, handlers, routes, fetch }` 的单文件 ES Module，**同一份代码两种部署方案任选其一，效果等价**：
+
+- **方案 A：Pages Functions**（推荐）→ 地址 `https://juhe-src-<id>.pages.dev`，不需要自备子域，国内一般可直连；
+- **方案 B：Worker** → 地址 `https://juhe-src-<id>.<你的子域>.workers.dev`。
+
+> 命名约定：源 id 为 `<id>`（= `manifest.id`），部署名统一用 `juhe-src-<id>`（Pages 项目名 / Worker 名都按这个来）。
+
+### 方案 A：Pages Functions（地址 https://juhe-src-<id>.pages.dev）
+
+原理：源 JS 原样作为 Pages 项目的 advanced mode 入口 `_worker.js`，不需要改动任何代码。
+
+#### A-1：wrangler 命令行
 
 新建一个部署目录（例如 `out/deploy_src_mysrc/`）：
+
+```toml
+# wrangler.toml
+name = "juhe-src-mysrc"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-12-28"
+```
+
+```bash
+mkdir -p dist && cp sources/mysrc.js dist/_worker.js
+npx wrangler pages project create juhe-src-mysrc --production-branch=main   # 仅首次
+npx wrangler pages deploy --project-name=juhe-src-mysrc --branch=main --commit-dirty=true
+# 得到：https://juhe-src-mysrc.pages.dev
+```
+
+#### A-2：Dashboard 手动拖拽（不用命令行）
+
+1. 本地准备一个只含 `_worker.js` 的文件夹（如 `juhe-src-mysrc/`），把 `sources/mysrc.js` 整份复制进去并改名为 `_worker.js`：
+   ```
+   juhe-src-mysrc/
+   └─ _worker.js      ← 内容 = sources/mysrc.js，一字不改
+   ```
+   注意：`_worker.js` 必须在文件夹根目录（不要套一层 `dist/`）；可直接拖文件夹，也可打包成 zip 拖。
+2. Cloudflare Dashboard → **Workers & Pages → 创建 → Pages → 拖拽上传 / 上传资产（Direct Upload / Drag and drop your files）**。
+3. 项目名填 `juhe-src-mysrc`（决定最终地址 `https://juhe-src-mysrc.pages.dev`），把文件夹或 zip 拖进上传框 → **部署站点（Deploy site）**。
+4. 以后更新：进该项目 → **创建新部署（Create new deployment）** → 选 **Production** → 重新拖最新文件夹 → 保存并部署。
+
+注意：
+
+- 控制台拖拽上传只支持 `_worker.js` 单文件，**不支持 `functions/` 文件夹**（那种必须用 wrangler）；源都是单文件，不受影响。
+- Direct Upload 项目不能事后改成 Git 集成，更新就是再拖一次（或改用 wrangler 命令部署同名项目）。
+- 新建的 `<项目名>.pages.dev` 子域解析偶尔要等几分钟才在本地网络生效；公共 DNS（`223.5.5.5` / `8.8.8.8`）能解析即可，用 `nslookup` / `Resolve-DnsName` 确认。
+
+### 方案 B：Worker（地址 https://juhe-src-<id>.<你的子域>.workers.dev）
+
+#### B-1：wrangler 命令行
+
+新建一个部署目录（例如 `workers/mysrc/`）：
 
 ```toml
 # wrangler.toml
@@ -317,16 +369,27 @@ npx wrangler deploy
 # 得到：https://juhe-src-mysrc.<你的子域>.workers.dev
 ```
 
-### 方式 B：Cloudflare Dashboard 手动
+#### B-2：Cloudflare Dashboard 手动
 
 Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js` **整份**粘贴进去 → 部署 → 记下 `https://xxx.workers.dev`。
 （不需要改任何 import/export；文件末尾已包含 `export default { manifest, handlers, routes, fetch }`。）
 
+### 两种方案对比
+
+| | 方案 A：Pages Functions | 方案 B：Worker |
+| --- | --- | --- |
+| 地址 | `https://juhe-src-<id>.pages.dev`（无需自备子域） | `https://juhe-src-<id>.<你的子域>.workers.dev` |
+| 国内直接访问 | 一般可直连（推荐） | 常被 DNS 污染/阻断，本机直连和远程自检不方便 |
+| 壳内使用 | 一样（壳服务端抓取 + `/s/<id>/...` 同源网关） | 一样 |
+| 迭代更新 | `wrangler pages deploy ...`，或控制台「创建新部署」重拖 | `wrangler deploy`，或控制台重新粘贴部署 |
+| 手动部署载体 | 拖文件夹 / zip（`_worker.js`） | 在 Worker 编辑器粘贴整份代码 |
+
 ### 部署后验证
 
-- 浏览器或 `curl` 打开 `https://<worker>/source.json` 应返回清单 JSON；
-- `https://<worker>/health` 返回 `{"ok":true,...}`；
-- 若是多源项目，注意每个源用不同的 Worker `name`，`manifest.id` 也不能重复（壳里同 id 会覆盖导入）。
+- 浏览器或 `curl` 打开 `https://<部署地址>/source.json` 应返回清单 JSON（`{"api":1,"id":"mysrc",...}`）；
+- `https://<部署地址>/health` 返回 `{"ok":true,...}`；
+- 本机打不开 `workers.dev` 时，改用方案 A 的 `pages.dev` 地址验证，或只跑 `source_check --file` 后在壳里验证；
+- 若是多源项目，注意每个源用不同的部署名（`juhe-src-<id>`），`manifest.id` 也不能重复（壳里同 id 会覆盖导入）。
 
 ---
 
@@ -334,7 +397,7 @@ Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js
 
 ### 页面操作
 
-1. 打开壳（如 https://<你的壳域名>.pages.dev）→ 顶栏「换源」→「＋ 导入源」→ 粘贴源 Worker 地址 → 导入。
+1. 打开壳（如 https://<你的壳域名>.pages.dev）→ 顶栏「换源」→「＋ 导入源」→ 粘贴源地址（Pages 的 `https://juhe-src-<id>.pages.dev` 或 Worker 的 `https://juhe-src-<id>.<子域>.workers.dev` 均可）→ 导入。
 2. 导入成功会自动切到新源并出现「导入」徽标；点开任意卡片应能进详情、选集、播放。
 3. 长期保存依赖壳绑定 KV：变量名 `SOURCES`（这个空壳已绑定 `juhe-sources`）。
 
@@ -342,8 +405,9 @@ Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js
 
 ```bash
 # 导入（同 id 再次导入 = 更新清单与地址）
+# 方案 A 地址：https://juhe-src-mysrc.pages.dev；方案 B 地址：https://juhe-src-mysrc.<你的子域>.workers.dev
 curl -X POST https://<你的壳域名>.pages.dev/api/sources/import \
-  -H 'Content-Type: application/json' -d '{"url":"https://juhe-src-mysrc.xxx.workers.dev"}'
+  -H 'Content-Type: application/json' -d '{"url":"https://juhe-src-mysrc.pages.dev"}'
 
 # 查看已导入源（含改写后的 imgProxy 等）
 curl https://<你的壳域名>.pages.dev/api/sources
@@ -378,13 +442,13 @@ curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
 
 | 改了什么 | 需要做什么 |
 | --- | --- |
-| 只改 handler 逻辑 / 代理逻辑 / 解析规则 | 重新 `npx wrangler deploy` 即可，壳里的源清单没变，马上生效 |
-| 改了 `manifest`（name/short/types/sorts/ranks/secs/imgProxy/routes） | 重新部署源 Worker 后，在壳里执行 `POST /api/sources/refresh`（或重新导入同地址/同 id，或在换源列表重导），否则壳 KV 里仍是旧清单 |
+| 只改 handler 逻辑 / 代理逻辑 / 解析规则 | 按部署方案重新部署即可（A：`wrangler pages deploy` 或控制台「创建新部署」重拖；B：`wrangler deploy` 或控制台重部署），壳里的源清单没变，马上生效 |
+| 改了 `manifest`（name/short/types/sorts/ranks/secs/imgProxy/routes/version） | 重新部署源后，在壳里执行 `POST /api/sources/refresh`（或重新导入同地址/同 id，或在换源列表重导），否则壳 KV 里仍是旧清单 |
 | 改了 `manifest.id` | 视为新源：导入新地址；旧 id 条目在壳里点 ✕ 删掉 |
-| 源 Worker 换了域名 | 在壳里删除旧条目后重新导入新地址（或重导覆盖同 id） |
+| 源换了地址（如 Worker ↔ Pages、换域名） | 用新地址重新导入（同 id 覆盖），或删除旧条目再导入；旧部署可留着不影响 |
 | 不再使用 | 壳「换源」列表该源右侧 `✕`，或 `POST /api/sources/remove {"id":"..."}` |
 
-> 壳的 KV（key `sources_state`）只保存源地址与清单快照，不保存源数据；真实数据每次由远程 Worker 实时/缓存返回。
+> 壳的 KV（key `sources_state`）只保存源地址与清单快照，不保存源数据；真实数据每次由远程源（Pages Functions 或 Worker）实时/缓存返回。
 
 ---
 
@@ -406,9 +470,11 @@ curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
-| 导入报「未能读取源清单（https://.../source.json）」 | Worker 未部署好、`fetch` 没处理 `/source.json`、路径/地址错、或源站被 Cloudflare 拦截；先在浏览器直接打开 `<worker>/source.json` 验证 |
+| 导入报「未能读取源清单（https://.../source.json）」 | 源未部署好、`fetch` 没处理 `/source.json`、路径/地址错、或源站被 Cloudflare 拦截；先在浏览器直接打开 `<源地址>/source.json` 验证 |
 | 导入报「源清单 id 不合法」 | `manifest.id` 不是 2–24 位小写字母/数字/`-`/`_`，改后重新部署再导入 |
-| 导入报「这是源包代码文件（.js）」 | 不能填 `.js` 地址；把 `sources/<id>.js` 部署成 Worker 后填 Worker 根地址 |
+| 导入报「这是源包代码文件（.js）」 | 不能填 `.js` 地址；把 `sources/<id>.js` 部署成 Pages Functions 或 Worker 后填其根地址 |
+| 方案 A 新建的 `juhe-src-<id>.pages.dev` 本机打不开（无法解析域名） | 新 Pages 子域 DNS 还没在本地生效或有负缓存：等几分钟 / 换公共 DNS（`223.5.5.5`、`8.8.8.8`）验证；壳服务端照常可导入 |
+| 方案 A 控制台拖拽后访问 404 / 页面空白 | 上传的文件夹里 `_worker.js` 位置不对（必须在拖入文件夹的根目录、文件名带下画线）；或误传了 `functions/` 文件夹（控制台拖拽不支持，改用单文件或 wrangler） |
 | 导入成功但首页空白/无内容 | `manifest.secs` 的 `key` 不是 `hot/fresh/top`，或 `/category` 对 `sort/type` 映射后返回空；先单独调 `/category?type=6&sort=hits&pg=1` |
 | 首页有内容但详情无选集 | `detail.list[0].vod_play_url` 缺失或格式不对（必须 `名称$playId#名称$playId`） |
 | 点击播放无反应/一直加载 | `/play` 返回的 `url` 为空或 404；若返回 `/proxy?...`，检查 `routes` 是否包含 `/proxy`、`/proxy` 是否实现 |

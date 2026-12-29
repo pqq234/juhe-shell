@@ -46,7 +46,9 @@
 └──────────────────────────────────────┬──────────────────────────────────────────┘
                                        │ 反向代理 / 源网关
                                        ▼
-                源 Worker（https://<name>.<subdomain>.workers.dev）
+                源（两种部署方案任选）
+                  A：Pages Functions  https://juhe-src-<id>.pages.dev
+                  B：Worker           https://juhe-src-<id>.<subdomain>.workers.dev
                   GET /source.json  → manifest（壳据此校验并登记）
                   /home /category /detail /play /search /go/... /stats
                   /img /proxy 等自定义 routes
@@ -122,12 +124,28 @@ curl https://<your-shell>.pages.dev/health
 
 `"kv":true` 表示持久化已生效；`kv:false` 说明 KV 没绑上或没重新部署。
 
-### 3. 部署一个示例源 Worker
+### 3. 部署一个示例源（两种方案任选）
 
-Dashboard → Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/demo.js` **整份**粘贴进去 → 部署，得到一个 `https://<name>.<subdomain>.workers.dev` 地址。浏览器打开该地址能看到 `source.json` 即成功。
+源的同一份单文件 JS 可以部署成 **Pages Functions（方案 A，推荐）** 或 **Worker（方案 B）**，效果等价；方案 A 的 `*.pages.dev` 地址国内一般可直连、无需自备子域。
 
-或用 wrangler：
+**方案 A：Pages Functions（地址 `https://juhe-src-<id>.pages.dev`）**
 
+- 命令行：
+```bash
+mkdir -p deploy_src_demo/dist && cp sources/demo.js deploy_src_demo/dist/_worker.js
+cat > deploy_src_demo/wrangler.toml <<'EOF'
+name = "juhe-src-demo"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-01-01"
+EOF
+npx wrangler pages project create juhe-src-demo --production-branch=main   # 仅首次
+cd deploy_src_demo && npx wrangler pages deploy --project-name=juhe-src-demo --branch=main --commit-dirty=true
+```
+- 或控制台手动拖拽：准备只含 `_worker.js` 的文件夹（`sources/demo.js` 改名放根目录）→ Dashboard → **Workers & Pages → 创建 → Pages → 拖拽上传（Direct Upload）** → 项目名 `juhe-src-demo` → 拖入文件夹 → 部署。
+
+**方案 B：Worker（地址 `https://juhe-src-demo.<你的子域>.workers.dev`）**
+
+- 命令行：
 ```bash
 mkdir -p my-source && cp sources/demo.js my-source/worker.js
 cat > my-source/wrangler.toml <<'EOF'
@@ -138,10 +156,13 @@ workers_dev = true
 EOF
 cd my-source && npx wrangler deploy
 ```
+- 或控制台：Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/demo.js` 整份粘贴 → 部署。
+
+部署后浏览器打开 `https://<部署地址>/source.json` 能看到清单 JSON 即成功。两种方案的详细步骤与对比见 [docs/deploy.md](docs/deploy.md) 第 4 节 / [docs/source-workflow.md](docs/source-workflow.md) 第 7 节。
 
 ### 4. 在壳里导入
 
-打开壳站点 → 点「＋ 导入源」→ 粘贴源 Worker 根地址 → 点「导入源」。成功后自动切到新源，引导页消失。
+打开壳站点 → 点「＋ 导入源」→ 粘贴源根地址（方案 A：`https://juhe-src-<id>.pages.dev`；方案 B：`https://juhe-src-<id>.<子域>.workers.dev`）→ 点「导入源」。成功后自动切到新源，引导页消失。
 
 也可以用接口：
 

@@ -16,8 +16,8 @@
 聚合影视 v2 是「壳 + 源」分离结构：
 
 - **壳**（`_worker.js`，部署在 `<你的壳域名>.pages.dev` 这类 Pages 上）：只有页面、源管理、分发和网关，不带数据。
-- **源**（你自己写的单文件 JS，部署成一个 **Cloudflare Worker**）：负责去目标站抓数据，按固定协议返回 JSON / 图片 / 视频流。
-- 用户在壳里「换源 → ＋ 导入源」填的是**源 Worker 的根地址**（如 `https://juhe-src-xxx.xxx.workers.dev`）。
+- **源**（你自己写的单文件 JS，可以部署成 **Cloudflare Pages Functions** 或 **Cloudflare Worker**，两种方案任选）：负责去目标站抓数据，按固定协议返回 JSON / 图片 / 视频流。
+- 用户在壳里「换源 → ＋ 导入源」填的是**源根地址**（方案 A：`https://juhe-src-xxx.pages.dev`；方案 B：`https://juhe-src-xxx.xxx.workers.dev`）。
 
 一次完整播放经过的路径：
 
@@ -49,13 +49,15 @@
 2. **准备一份完整项目目录**（二选一）：
    - 解压 `聚合影视-空壳-v2.0.0.zip`（本教程以它为准，里面 `sources/` 下已有 7 个源 + `demo.js` + `tutorial.js`）
    - 或者用 `聚合影视-空壳/`
-3. **wrangler 登录**（部署 Worker 用）：
+3. **wrangler 登录**（用命令部署源时需要，纯控制台手动部署可跳过）：
    ```bash
    npx wrangler --version
    npx wrangler whoami
    ```
    没登录就执行 `npx wrangler login`，浏览器点 Allow。
-4. 记住你自己的源 Worker 名字规范：`juhe-src-<id>`（如 `juhe-src-tutorial`），域名会是 `https://juhe-src-<id>.<你的子域>.workers.dev`。
+4. 记住你自己的源部署名规范：`juhe-src-<id>`（如 `juhe-src-tutorial`）。
+   - 方案 A（Pages Functions）：地址 `https://juhe-src-<id>.pages.dev`（推荐，无需自备子域，国内一般可直连）
+   - 方案 B（Worker）：地址 `https://juhe-src-<id>.<你的子域>.workers.dev`
 
 ---
 
@@ -72,21 +74,29 @@ node tools/source_check.mjs --file sources/demo.js
 ```
 
 ```bash
-# 2) 部署成一个独立 Worker（在临时目录里）
-mkdir deploy_src_demo && cd deploy_src_demo
-# 把 ../sources/demo.js 复制成 worker.js，并新建 wrangler.toml：
-#   name = "juhe-src-demo"
-#   main = "worker.js"
-#   compatibility_date = "2026-12-28"
-#   workers_dev = true
-npx wrangler deploy
-# 输出里会给出 https://juhe-src-demo.<子域>.workers.dev
+# 2) 部署成一个独立源（两种方案任选，推荐方案 A：Pages Functions）
+# 方案 A-1：wrangler 命令
+mkdir -p deploy_src_demo/dist && cp sources/demo.js deploy_src_demo/dist/_worker.js
+cat > deploy_src_demo/wrangler.toml <<'EOF'
+name = "juhe-src-demo"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-12-28"
+EOF
+npx wrangler pages project create juhe-src-demo --production-branch=main   # 仅首次
+cd deploy_src_demo && npx wrangler pages deploy --project-name=juhe-src-demo --branch=main --commit-dirty=true
+# 输出会给出 https://juhe-src-demo.pages.dev
+
+# 方案 A-2：控制台拖拽 —— 文件夹里只放一个 _worker.js（= sources/demo.js 改名），
+#   Dashboard → Workers & Pages → 创建 → Pages → 拖拽上传（Direct Upload）→ 项目名 juhe-src-demo → 部署
+
+# 方案 B（Worker）：在 deploy_src_demo/ 里放 worker.js + wrangler.toml（name/main/compatibility_date/workers_dev）后
+#   npx wrangler deploy   → 得到 https://juhe-src-demo.<子域>.workers.dev
 ```
 
-3. 打开壳站点（如 https://<你的壳域名>.pages.dev）→ 顶栏「换源」→「＋ 导入源」→ 粘贴上面的地址 → 点导入。
+3. 打开壳站点（如 https://<你的壳域名>.pages.dev）→ 顶栏「换源」→「＋ 导入源」→ 粘贴上面的地址（`https://juhe-src-demo.pages.dev` 或 Worker 地址）→ 点导入。
 4. 导入成功后页面自动切到「演示源」，首页能看到 6 张演示卡片；点一张 → 进详情 → 选集 → 能播测试流（`test-streams.mux.dev`）。
 
-> 如果本机打不开 `workers.dev` 域名（常见 DNS 污染）：**不影响**导入和播放——壳在 Cloudflare 边缘抓源，并把返回里的源 Worker 地址改写成同源 `/s/<id>/...`，浏览器只访问壳域名。本机 `node tools/source_check.mjs https://...workers.dev` 可能报 fetch failed，此时用 `--file` 模式自检即可。
+> 如果本机打不开 `workers.dev` 域名（常见 DNS 污染）：**不影响**导入和播放——壳在 Cloudflare 边缘抓源，并把返回里的源地址改写成同源 `/s/<id>/...`，浏览器只访问壳域名。本机 `node tools/source_check.mjs https://...workers.dev` 可能报 fetch failed，此时改用方案 A 的 `pages.dev` 地址自检，或 `--file` 模式自检即可。
 
 ---
 
@@ -381,13 +391,42 @@ node tools/source_check.mjs --file sources/mysrc.js
 > `http://127.0.0.1:8931/proxy?url=https%3A%2F%2Ftest-streams.mux.dev%2Fx36xhzz%2Fx36xhzz.m3u8`
 > 返回的 m3u8 第一行分片应已是 `https://test-streams.mux.dev/x36xhzz/url_0/...m3u8`（绝对地址）。
 
-### 4.7 第七步：部署为源 Worker
+### 4.7 第七步：部署为独立源（两种方案）
+
+同一份 `sources/mysrc.js` 可以部署成 Pages Functions 或 Worker，**任选其一，效果等价**。
+
+**方案 A：Pages Functions（推荐，地址 `https://juhe-src-mysrc.pages.dev`）**
 
 在临时目录 `deploy_src_mysrc/`：
 
 ```
 deploy_src_mysrc/
-├─ worker.js        ← 把 sources/mysrc.js 整份复制过来（内容完全一致，不用改）
+├─ wrangler.toml
+└─ dist/
+   └─ _worker.js      ← 把 sources/mysrc.js 整份复制过来改名（内容完全一致，不用改）
+```
+
+```toml
+name = "juhe-src-mysrc"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-12-28"
+```
+
+```bash
+cd deploy_src_mysrc
+npx wrangler pages project create juhe-src-mysrc --production-branch=main   # 仅首次
+npx wrangler pages deploy --project-name=juhe-src-mysrc --branch=main --commit-dirty=true
+# 成功输出：https://juhe-src-mysrc.pages.dev
+```
+
+或者不用命令行（控制台手动拖拽）：准备一个只含 `_worker.js` 的文件夹（`sources/mysrc.js` 改名放根目录，不要套 `dist/`）→ Dashboard → **Workers & Pages → 创建 → Pages → 拖拽上传（Direct Upload）** → 项目名 `juhe-src-mysrc` → 拖入文件夹 → 部署站点。以后更新点「创建新部署 → Production」重拖一次。
+（控制台拖拽只支持 `_worker.js` 单文件，不支持 `functions/` 文件夹。）
+
+**方案 B：Worker（地址 `https://juhe-src-mysrc.<你的子域>.workers.dev`）**
+
+```
+deploy_src_mysrc/
+├─ worker.js         ← 把 sources/mysrc.js 整份复制过来改名
 └─ wrangler.toml
 ```
 
@@ -406,21 +445,21 @@ npx wrangler deploy
 
 或者不用命令行：Cloudflare Dashboard → Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js` 整份粘贴进去 → 部署。
 
-部署成功判定：打开 `https://juhe-src-mysrc.<子域>.workers.dev/source.json` 能看到 `{"api":1,"id":"mysrc",...}`；`/health` 返回 `{"ok":true,...}`。
-（本机打不开 workers.dev 时，可用 `node tools/source_check.mjs https://...` 在能联网的机器验证，或直接下一步用壳验证。）
+**部署成功判定**：打开 `https://<部署地址>/source.json` 能看到 `{"api":1,"id":"mysrc",...}`；`/health` 返回 `{"ok":true,...}`。
+（本机打不开 `workers.dev` 时，改用方案 A 的 `pages.dev` 地址验证，或用 `node tools/source_check.mjs https://...` 在能联网的机器验证，或直接下一步用壳验证。新建的 `pages.dev` 子域解析可能要几分钟才在本地生效。）
 
 ### 4.8 第八步：导入壳并全链路验证
 
-**页面操作**：打开壳 → 顶栏「换源」→「＋ 导入源」→ 粘贴 `https://juhe-src-mysrc.<子域>.workers.dev` → 导入。成功后自动切换源，出现「导入」徽标，点卡片进详情/播放。
+**页面操作**：打开壳 → 顶栏「换源」→「＋ 导入源」→ 粘贴源地址（方案 A：`https://juhe-src-mysrc.pages.dev`；方案 B：`https://juhe-src-mysrc.<子域>.workers.dev`）→ 导入。成功后自动切换源，出现「导入」徽标，点卡片进详情/播放。
 
 **接口操作**（把地址换成你的壳地址）：
 
 ```bash
 SHELL=https://<你的壳域名>.pages.dev
 
-# 导入
+# 导入（方案 A 地址；方案 B 把 url 换成 https://juhe-src-mysrc.<子域>.workers.dev）
 curl -s -X POST $SHELL/api/sources/import -H 'Content-Type: application/json' \
-  -d '{"url":"https://juhe-src-mysrc.xxx.workers.dev"}'
+  -d '{"url":"https://juhe-src-mysrc.pages.dev"}'
 
 # 列出所有源（看 imgProxy 是否被改写成 /s/mysrc/img?url={url}）
 curl -s $SHELL/api/sources
@@ -446,7 +485,7 @@ curl -s "$SHELL/play?src=mysrc&id=<playId>"
 3. **抓详情**：打开一部片子的详情页 → 找标题/封面/简介/分集标识 → 改 `fetchDetailFromUpstream`，返回 `episodes:[{name, playId}]`。
 4. **抓播放**：打开一集播放页 → 找 m3u8 地址（常藏在 `player_aaaa` JSON、`<video>`、或某个 `/api/play` 接口）→ 改 `resolvePlayFromUpstream`，返回 `{ m3u8, referer }`；若 m3u8 需鉴权，把 `Referer/User-Agent` 填进 `/proxy` 的 `reqHeaders`。
 5. **改清单**：`id/name/short/desc`，把 `types` / `sorts` / `secs` 改成目标站真实分类与排序。
-6. **自检 → 部署 → 导入 → 验证**（第四课 4.6–4.8 四步；改完只重新 `wrangler deploy` 源 Worker，壳里不用动）。
+6. **自检 → 部署 → 导入 → 验证**（第四课 4.6–4.8 四步；改完按所用部署方案重新部署源：方案 A 重新 `wrangler pages deploy` 或控制台「创建新部署」重拖；方案 B 重新 `wrangler deploy`。只改逻辑时壳里不用动）。
 
 > 如果源站经常换域名：不要写死 `UPSTREAM_ORIGIN`，在抓取前先做「自动寻址 + 缓存 10 分钟 + 失败换下一条线路」。照搬 `sources/yeshe.js` 的 `discoverOrigins / ensureOrigin / probeOrigin` 或 `sources/hsck.js` 的线路池即可。
 
@@ -481,7 +520,9 @@ curl -s "$SHELL/play?src=mysrc&id=<playId>"
 | 播放 403 / 分片 404 | 缺 Referer/UA，或 m3u8 相对分片未改写，或分片不走代理 | 按 4.4 检查 `/proxy` 返回的 m3u8 每一行是不是绝对地址/代理地址 |
 | 改了 manifest 壳里没变 | 壳 KV 存的是导入时的清单快照 | `curl -s -X POST $SHELL/api/sources/refresh -H 'Content-Type: application/json' -d '{}'` 或删除后重导 |
 | 换浏览器/换设备源没了 | 壳没绑 KV（`/health` 里 `kv:false`） | 绑 KV 变量 `SOURCES` 后重新部署 |
-| 本机 curl workers.dev 超时 | 本机网络 DNS 污染，不是源的问题 | 用壳域名验证；或 `source_check --file` |
+| 本机 curl workers.dev 超时 | 本机网络 DNS 污染，不是源的问题 | 改用方案 A 的 `pages.dev` 地址；用壳域名验证；或 `source_check --file` |
+| 方案 A 新建的 `juhe-src-<id>.pages.dev` 无法解析 | 新子域 DNS 还没在本地生效/有负缓存 | 等几分钟，或换公共 DNS（`223.5.5.5`/`8.8.8.8`）验证；壳服务端导入不受影响 |
+| 方案 A 拖拽后访问 404 / 空白 | `_worker.js` 不在拖入文件夹的根目录，或误传了 `functions/` 文件夹 | 文件夹根目录只放 `_worker.js`（= 源文件改名）再拖；`functions/` 只能用 wrangler 部署 |
 
 ---
 
@@ -490,9 +531,12 @@ curl -s "$SHELL/play?src=mysrc&id=<playId>"
 ```bash
 # 自检源文件
 node tools/source_check.mjs --file sources/<id>.js
-# 自检已部署源
+# 自检已部署源（方案 A：pages.dev / 方案 B：workers.dev）
+node tools/source_check.mjs https://juhe-src-<id>.pages.dev
 node tools/source_check.mjs https://juhe-src-<id>.<子域>.workers.dev
-# 部署源 Worker（目录里需 worker.js + wrangler.toml）
+# 部署源（方案 A：Pages Functions；dist/_worker.js + wrangler.toml）
+npx wrangler pages deploy --project-name=juhe-src-<id> --branch=main --commit-dirty=true
+# 部署源（方案 B：Worker；worker.js + wrangler.toml）
 npx wrangler deploy
 # 壳侧接口
 POST /api/sources/import   {"url":"https://..."}   导入/更新
@@ -520,4 +564,4 @@ GET  /category /detail /play /search /go/*?src=<id>  数据接口
 
 1. **改数据**：把 `tutorial.js` 的 `CATALOG` 加 2 条，改 `PAGE_SIZE = 2`，自检确认 `pagecount = 4`。
 2. **改代理**：让教程源的 `/play` 直接返回公开测试流绝对地址（不走 `/proxy`），再对比壳 `/play` 返回的地址有何不同（提示：壳会原样保留外部域名）。
-3. **接一个真实源**：挑一个短剧站，按第五课 6 步改 `mysrc.js`，通过 `source_check --file`（无 FAIL）后 `wrangler deploy`，在壳里导入并实际播放。
+3. **接一个真实源**：挑一个短剧站，按第五课 6 步改 `mysrc.js`，通过 `source_check --file`（无 FAIL）后按方案 A 或 B 部署，在壳里导入并实际播放。

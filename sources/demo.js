@@ -1,9 +1,13 @@
 /**
  * 聚合影视 · 示例远程源（demo）—— 用来体验「壳源分离 / 导入源」
  * ------------------------------------------------------------------
- * 部署：Cloudflare Dashboard → Workers & Pages → 创建 Worker → 把本文件整份粘贴 → 部署
- *       得到一个 https://xxx.workers.dev 地址
- * 导入：打开聚合影视壳 → 顶栏「换源」→「＋ 导入源」→ 粘贴上面的 Worker 地址
+ * 部署（两种方案任选，效果等价，推荐方案 A）：
+ *   A. Pages Functions：本文件整份改名 _worker.js 放进文件夹根目录 →
+ *      Workers & Pages → 创建 → Pages → 拖拽上传（Direct Upload）→ 部署
+ *      得到 https://<项目名>.pages.dev（也可 wrangler pages deploy，见 docs/deploy.md）
+ *   B. Worker：Workers & Pages → 创建 Worker → 把本文件整份粘贴 → 部署
+ *      得到一个 https://xxx.workers.dev 地址
+ * 导入：打开聚合影视壳 → 顶栏「换源」→「＋ 导入源」→ 粘贴上面的源地址
  * 说明：本文件不依赖任何外部接口，返回演示数据；播放使用公开测试流
  *       （https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8）
  * ------------------------------------------------------------------
