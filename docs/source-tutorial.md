@@ -353,6 +353,23 @@ vod_play_url: d.episodes.map((e) => e.name + "$" + e.playId).join("#"),
   - m3u8 文本里的**裸相对分片路径**（如 `0001.ts`）不会自动补全 → 必须由你的源在 `/proxy` 里转成绝对地址；
   - `/s/<id>/...` 壳同源网关仍保留（兼容/回退），但默认链路不再经过它。
 
+> **写源必看：壳页面是全局 `no-referrer`，直连 CDN 的地址要按「不带 Referer」验收**
+>
+> v2.1.0 的壳页面在 `<head>` 里加了一行 `<meta name="referrer" content="no-referrer">`：浏览器从壳页面发出的**所有**请求（`fetch`、`<video>`、hls.js 的 XHR、图片、iframe）都不带 `Referer` 头，也不把壳域名 `juhe-empty.pages.dev` 传给第三方。写源时按下面几条处理：
+>
+> 1. **走本源 Worker `/proxy`、`/img` 的请求不受影响**：上游要的 `Referer` / `User-Agent` 必须由你在源 Worker 的 `fetch` 里设置（`headers: { "Referer": "https://源站/", "User-Agent": UA }`），不要依赖浏览器带过来。
+> 2. **返回直连第三方 CDN 的 m3u8 / mp4 / 分片时，必须测「不带 Referer」**：浏览器直连时没有 Referer，如果 CDN 强制要求非空 Referer 才给 200/206，这个地址在网页里就会 403/失败。这种地址应改回本源 `/proxy?url=...` 代理（能播，但会消耗 Worker 请求），不要直接返回 CDN 直链。
+> 3. **验收命令不要用壳域名 Referer 当标准**：
+>    ```bash
+>    # 线上浏览器的真实行为：不带 Referer
+>    curl.exe -sS -o NUL -w "%{http_code} %{content_type}\n" "<直连地址>"
+>    # 对照：带壳域名 Referer（很多 CDN 会直接 403，不能拿这个结果判断线上可用）
+>    curl.exe -sS -o NUL -w "%{http_code} %{content_type}\n" -H "Referer: https://juhe-empty.pages.dev/" "<直连地址>"
+>    ```
+>    顺便确认响应带 `Access-Control-Allow-Origin: *`；m3u8 抽第一条分片按同样方式测（例如 fkbae 的 BunnyCDN 对带壳域名 Referer 的分片返回 403，不带 Referer 返回 206，所以分片可以直连）。
+> 4. `/play` 返回的 `header.referer` 只对支持自定义请求头的播放器（部分 App/TVBox）有意义；网页版 hls.js 直连分片时不会带 Referer，别指望靠 `header.referer` 解决直链防盗链。
+> 5. **同一源可能有多套播放器/格式，别只测第一条**：例如 fkbae 老文章内嵌 `snstr.php`（只有 mp4）、新文章内嵌 `snstrhls.php`（只有 m3u8），抓错接口会拿到 404 死链。解析播放地址时按条目内容选择对应接口，并在 `/play` 里对拿到的媒体地址做一次 `Range: bytes=0-0` 探活（失败就换下一个候选）；测试时至少跨几页抽样。
+
 ### 4.5 第五步：入口 `__FETCH`（不用改，知道顺序即可）
 
 ```
@@ -525,6 +542,7 @@ curl -s "$SHELL/play?src=mysrc&id=<playId>"
 | 点播放一直转圈 / 报错 | `/play` 返回 url 空或 404 | 直接调 `/play?src=mysrc&id=<playId>`；若返回 `/proxy?...`，确认 `routes` 含 `/proxy` 且代理能 200 |
 | 封面裂图 | imgProxy 没实现/不在 routes / 源站防盗链 / 加密图 | 用 `<worker>/img?url=<图片>` 直接测；补 Referer；加密图先解密 |
 | 播放 403 / 分片 404 | 缺 Referer/UA，或 m3u8 相对分片未改写，或直连分片被源站 CDN 拦截 | 按 4.4 检查 `/proxy` 返回的 m3u8 每一行：分片应为绝对地址（直连）或 `/proxy?url=...`；被 CDN 拦截的分片改回代理 |
+| 详情/直连能播，连刷却一直转圈或报 `net::ERR_FAILED` | 返回的是直连 CDN 地址，但该 CDN 对带壳域名 Referer 返回 403；或该条目的 m3u8 是死链（如 fkbae 老文章只存在 mp4） | 直连接口按「不带 Referer」的 `curl` 结果验收（见 4.4 的 no-referrer 提示）；若 CDN 要求非空 Referer 就改走本源 `/proxy`；按条目选对播放器接口并对媒体地址做 `Range: bytes=0-0` 探活 |
 | 页面/封面/播放跨域失败（CORS） | 源响应缺 `Access-Control-Allow-Origin: *`，或源域名浏览器不可直连 | 源所有响应加 CORS `*`；源改用 Pages Functions（`*.pages.dev`）部署；`source_check` 第 2 项会检查 |
 | 升级后分片仍走源代理、额度没降 | 源还是旧版 `rewriteM3u8Text`（全部分片 `/proxy?url=`） | 用 v2.1.0 模板改写并重新部署源，见 `docs/quota-optimization.md` |
 | 改了 manifest 壳里没变 | 壳 KV 存的是导入时的清单快照 | `curl -s -X POST $SHELL/api/sources/refresh -H 'Content-Type: application/json' -d '{}'` 或删除后重导 |

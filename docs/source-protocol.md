@@ -124,7 +124,7 @@ export default {
 
 v2.1.0 起浏览器默认**直连源 Worker**（壳只负责页面与源管理，`/s/<id>/...` 网关仅作兼容/回退），所以：
 
-- **外部绝对地址**（`https://cdn.example.com/...m3u8`）：前端直接播放（有跨域/防盗链时请改走源内代理）。
+- **外部绝对地址**（`https://cdn.example.com/...m3u8`）：前端直接播放（有跨域/防盗链时请改走源内代理）。壳页面带全局 `<meta name="referrer" content="no-referrer">`，浏览器直连时不发送 `Referer`；外部直链需在**不带 Referer**时返回 200/206，若 CDN 强制要求非空 Referer 才能访问，必须改走源内 `/proxy?url=...` 代理（上游 `Referer`/`User-Agent` 由源 Worker 自己设置）。
 - **源内相对路径**（`/proxy?url=...`、`/img?url=...`）：路径必须出现在 `manifest.routes` 中；前端 `absRemoteData()` / 壳 `rewriteRemoteUrl()` 会补成 `源地址 + 路径`（内置源由壳注册根路由）。
 - **源 Worker 自身域名的绝对地址**：原样保留，浏览器直连源 Worker。
 - 源响应（JSON、`/play`、`/proxy`、`/img`）必须带 `Access-Control-Allow-Origin: *`，否则浏览器直连会被跨域拦截。

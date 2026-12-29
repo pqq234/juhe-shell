@@ -281,6 +281,14 @@ function rewriteM3u8Text(text, baseUrl, origin) {
 
 **如果源站 CDN 校验 Referer/UA，分片不能直连**：把分片分支改成 `return proxyFor(abs);`（全部分片走源 Worker 代理，旧行为，会按分片消耗 Worker 请求额度）。
 
+**写源必看：壳页面全局 `no-referrer`（v2.1.0）**
+- 壳页面 `<head>` 带 `<meta name="referrer" content="no-referrer">`，浏览器从壳页面发出的请求（`fetch`、`<video>`、hls.js、图片）**一律不带 `Referer`**。
+- 走本源 Worker `/proxy`、`/img` 的上游请求，`Referer` / `User-Agent` 必须由源 Worker 自己在 `fetch` 头里设置，不依赖浏览器。
+- 返回直连第三方 CDN 的 m3u8 / mp4 / 分片前，用**不带 Referer** 的 `curl` 验收：需返回 200/206 且带 `Access-Control-Allow-Origin: *`。CDN 若强制非空 Referer 才放行，该地址不能直连，改回本源 `/proxy?url=...`。
+- 不要拿带 `Referer: https://juhe-empty.pages.dev/` 的测试结果判断线上可用（不少 CDN 会把这个当外链直接 403，例如 fkbae 的 BunnyCDN；不带 Referer 反而 206）。
+- 一个源可能有多种播放器/格式（如 fkbae 老文章 `snstr.php` 只有 mp4、新文章 `snstrhls.php` 只有 m3u8）：按详情内容选择端点，并在 `/play` 用 `Range: bytes=0-0` 探活、失败换下一个候选，至少跨几页抽样测试。
+- `/play` 返回的 `header.referer` 只对支持自定义请求头的 App/TVBox 播放器有效；网页 hls.js 分片直连不会带 Referer。
+
 **壳/前端地址改写规则（v2.1.0，写源时按这个对齐）**：
 - 源返回的自身绝对地址（如 `https://juhe-src-xxx.pages.dev/proxy?url=...`）**原样保留**，浏览器直连源 Worker；
 - 以 `/` 开头且在 `manifest.routes` 白名单内的路径，补成 `entry.url + 原路径`（前端 `absRemoteData` / 壳 `rewriteRemoteUrl` 都会补）；
@@ -529,6 +537,8 @@ curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
 - [ ] `/category` 三种 `sort` × 至少一个 `type` 有数据或合理空列表，卡片字段齐全
 - [ ] `/detail` 的 `vod_play_url` 能解析出分集，`/play` 返回的 `url` 可拉到 m3u8
 - [ ] m3u8 内 https 分片直连源站 CDN 返回 200 且 `Content-Type` 合理（仍走 `/proxy?url=...` 或 `/s/<id>/...` 说明额度优化未生效）；AES key（若有）经源 `/proxy?url=...` 返回 200 的 16 字节
+- [ ] 直连 CDN 的 m3u8 / mp4 / 分片在**不带 Referer**时返回 200/206 且带 `Access-Control-Allow-Origin: *`（壳页面全局 `no-referrer`）；带 `Referer: https://juhe-empty.pages.dev/` 的测试结果不作准
+- [ ] 至少跨 2–3 页抽样多条内容验证 `/play` 地址不是死链（同源可能老条目只有 mp4、新条目只有 m3u8），并在源里对媒体地址做 `Range: bytes=0-0` 探活
 - [ ] 源响应的 JSON、`/play`、`/proxy`、`/img` 都带 `Access-Control-Allow-Origin: *`（浏览器直连必需）
 - [ ] 在壳里导入成功，换源列表出现该源，实际点播可播放
 - [ ] 壳 `/health` 的 `kv:true`，刷新页面/重新部署后源仍在（KV 持久化生效）
