@@ -4599,6 +4599,23 @@ const state = {
   heroList: [],
 };
 
+function absRemoteData(base, val) {
+  /* 远程源直连时，源返回的封面/播放地址多为相对路径（如 /ai/img?u=...、/ai/play.m3u8?...），按源站基址补全 */
+  if (typeof val === "string") {
+    return (val.charAt(0) === "/" && val.charAt(1) !== "/" && val.indexOf("/s/") !== 0) ? base + val : val;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) val[i] = absRemoteData(base, val[i]);
+    return val;
+  }
+  if (val && typeof val === "object") {
+    for (const k in val) {
+      if (Object.prototype.hasOwnProperty.call(val, k)) val[k] = absRemoteData(base, val[k]);
+    }
+    return val;
+  }
+  return val;
+}
 function api(path, params) {
   const p = Object.assign({}, params || {});
   const src = curSrc();
@@ -4607,8 +4624,17 @@ function api(path, params) {
   p.src = src.id;
   /* 分类/排序参数原样透传：内置源由源模块适配，远程源由远程 Worker 自行适配 */
   const qs = "?" + new URLSearchParams(p).toString();
-  return fetch(API_BASE + path + qs, { cache: "no-store" })
-    .then(r => r.json())
+  /* 远程源（已导入的独立 Pages Function）直接由浏览器请求源站，省掉壳的转发请求；失败回退壳网关 */
+  const direct = String((src && src.remote && src.url) || "").replace(/\/+$/, "");
+  const viaShell = () => fetch(API_BASE + path + qs, { cache: "no-store" })
+    .then(r => r.json());
+  const req = direct
+    ? fetch(direct + path + qs, { cache: "no-store" })
+        .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+        .then(d => absRemoteData(direct, d))
+    : viaShell();
+  return req
+    .catch(e => (direct && !/^HTTP 4/.test(String(e && e.message || e))) ? viaShell() : Promise.reject(e))
     .then(d => {
       if (d && d.error && !d.list && !d.hot && !d.episodes) console.warn("[api]", path, d.error);
       return d;

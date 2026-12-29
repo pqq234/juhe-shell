@@ -6,7 +6,7 @@
  *   ② 抓取解析层         fetchListFromUpstream / fetchDetailFromUpstream / resolvePlayFromUpstream
  *                        —— 接真实源站时只改这三个函数（演示用本地示例数据兜底）
  *   ③ 协议适配层         __HANDLERS：/stats /home /category /detail /play /search /go
- *   ④ 资源代理层         __ROUTES：/img（封面回退代理）、/proxy（m3u8 + 分片 + key 代理）
+ *   ④ 资源代理层         __ROUTES：/img（封面回退代理）、/proxy（m3u8 改写：https 分片直连源站，仅子清单/AES key/非 https 分片代理）
  *   ⑤ Worker 入口        __FETCH：CORS、/source.json、/health、接口分发、404、统一异常
  *
  * 部署（两种方案任选，效果等价，推荐方案 A）：
@@ -324,18 +324,36 @@ const __HANDLERS = {
 /* ========== ④ 资源代理层：图片 /img 与播放入口 /proxy ========== */
 
 /** 把 m3u8 里的分片行、#EXT-X-KEY 的 URI 补成绝对地址（相对路径能正确解析） */
-function rewriteM3u8Text(text, baseUrl) {
+/**
+ * v2.1.0 直连模板：https 视频分片直连源站 CDN（不消耗 Worker 请求额度），
+ * 仅 .m3u8 子清单、#EXT-X-KEY（AES 密钥）、非 https 的 #EXT-X-MAP、http 明文分片改走源内 /proxy 代理。
+ * 若源站 CDN 校验 Referer/UA 导致分片不能直连，把分片分支改成 return proxyFor(abs);
+ */
+function rewriteM3u8Text(text, baseUrl, origin) {
+  const PREFIX = "/proxy?url=";
+  const proxyFor = (abs) => origin + PREFIX + encodeURIComponent(abs);
   return String(text || "")
     .split(/\r?\n/)
     .map((line) => {
       const t = line.trim();
       if (!t) return line;
       if (t.charAt(0) === "#") {
-        return line.replace(/URI="([^"]+)"/g, function (m, u) {
-          return 'URI="' + absUrl(decodeHtml(u), baseUrl) + '"';
-        });
+        if (/^#EXT-X-KEY/i.test(t)) {
+          return line.replace(/URI="([^"]+)"/g, function (m, u) {
+            return 'URI="' + proxyFor(absUrl(decodeHtml(u), baseUrl)) + '"';
+          });
+        }
+        if (/^#EXT-X-MAP/i.test(t)) {
+          return line.replace(/URI="([^"]+)"/g, function (m, u) {
+            const abs = absUrl(decodeHtml(u), baseUrl);
+            return 'URI="' + (/^https:/i.test(abs) ? abs : proxyFor(abs)) + '"';
+          });
+        }
+        return line;
       }
-      return absUrl(t, baseUrl);
+      const abs = absUrl(t, baseUrl);
+      if (/\.m3u8(?:$|[?#])/i.test(abs) || !/^https:/i.test(abs)) return proxyFor(abs);
+      return abs;
     })
     .join("\n");
 }
@@ -402,7 +420,7 @@ const __ROUTES = {
     const ct = r.headers.get("content-type") || "";
     if (/mpegurl/i.test(ct) || /\.m3u8$/i.test(t.pathname)) {
       const txt = await r.text();
-      const rewritten = rewriteM3u8Text(txt, t.toString());
+      const rewritten = rewriteM3u8Text(txt, t.toString(), url.origin);
       return new Response(rewritten, {
         status: 200,
         headers: {

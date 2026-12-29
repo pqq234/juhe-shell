@@ -1,4 +1,4 @@
-# 聚合影视 · 源开发流程（v2.0.0 壳源分离版）
+# 聚合影视 · 源开发流程（v2.1.0 壳源分离版 · 含额度直连优化）
 
 > 适用：给本仓库的「聚合影视 · 壳（juhe-shell）」开发一个新的远程数据源（一个源 = 一个单文件 ES Module JS，可部署为 Cloudflare Pages Functions 或 Worker），部署后在壳里导入即可用。
 > 配套工具：`tools/source_check.mjs`（源自检脚本）；最小模板：`sources/demo.js`。
@@ -9,23 +9,24 @@
 
 ```
   浏览器
-    │  只访问壳域名 https://<你的壳域名>.pages.dev
+    │  页面 / 源管理：访问壳域名 https://<你的壳域名>.pages.dev
+    │  列表 / 详情 / 播放 / 封面：直连源 Worker（失败时回退壳网关 /s/<id>/...）
+    │  视频分片：直连源站 CDN（m3u8 子清单 / AES key 仍走源 Worker）
     ▼
 ┌────────────────────────────── 壳（Pages _worker.js）──────────────────────────────┐
-│ /                 前端页面（把源清单注入页面）                                     │
+│ /                 前端页面（注入源清单；远程源地址/封面为源站绝对地址）             │
 │ /api/sources/*    源管理：import / remove / refresh（存 KV 绑定 SOURCES）           │
-│ /s/<id>/<path>    源网关：把请求原样反代给远程源 Worker，并把返回里的             │
-│                   JSON 字符串 / m3u8 / 302 Location 中「指向该源 Worker 自身」的   │
-│                   地址改写成同源 /s/<id>/...（封面、播放、分片、key 全部同源）      │
-│ /category /detail /play /search /go/* ?src=<id>   标准数据接口，远程源自动反代    │
+│ /s/<id>/<path>    兼容/回退网关：转发给远程源 Worker，保留给直连失败或旧源兜底      │
+│ /category /detail /play /search /go/* ?src=<id>   直连失败时回退的数据接口转发     │
 └──────────────────────────────────────────────────────────────────────────────────┘
-    │  Cloudflare 边缘抓取（浏览器不直连源 Worker）
+    │  浏览器直连源 Worker（源响应必须带 Access-Control-Allow-Origin: *）
     ▼
-┌── 源（Worker：https://xxx.workers.dev / Pages：https://juhe-src-<id>.pages.dev）──┐
+┌── 源（Pages：https://juhe-src-<id>.pages.dev / Worker：https://xxx.workers.dev）──┐
 │ GET /source.json   源清单 manifest（壳导入时读取并校验）                    │
 │ GET /health        {ok:true}                                                │
 │ GET /stats /home /category /detail /play /search /go/<id>.<集>.m3u8        │
 │ 自定义路由（manifest.routes 声明，如 /img、/proxy、/hg/proxy …）            │
+│ m3u8 里分片直连源站 CDN；仅子清单 / AES key / http 分片走 /proxy 代理       │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -33,7 +34,8 @@
 
 - 源清单 `manifest.api = 1`，`manifest.id` 需匹配 `^[a-z0-9][a-z0-9_-]{1,23}$`。
 - 源文件 `sources/<id>.js` **本身就是完整入口**（`export default { manifest, handlers, routes, fetch }`），不需要再构建，直接部署成 Worker 或 Pages Functions（仓库提供两种部署方案，见第 7 节：方案 A = Pages Functions，方案 B = Worker）。
-- 源里返回给前端的**自引用地址**（图片代理、代理播放地址、m3u8 分片/key、302 Location）写成绝对地址或带 `/` 的相对路径都行——壳会改写成 `/s/<id>/...`；但相对路径必须位于 `manifest.routes` 声明白名单内（否则壳不改写）。
+- 源里返回给前端的**自引用地址**（图片代理、代理播放地址、m3u8 分片/key、302 Location）可以写带 `/` 的相对 `routes` 路径或源自身绝对地址：v2.1.0 起浏览器**直连源 Worker**，前端/壳会把这些相对路径按源站地址补全为绝对地址（`absRemoteData` / `rewriteRemoteUrl`）；相对路径必须位于 `manifest.routes` 白名单内。壳的 `/s/<id>/...` 同源网关仅作兼容与回退。
+- 源响应必须带 `Access-Control-Allow-Origin: *`（示例源自带）：JSON、`/play`、m3u8、`/img`、`/proxy` 响应都需要，否则浏览器直连会被跨域拦截。
 
 ---
 
@@ -58,7 +60,7 @@
 4. **播放怎么出**：`/play?id=<playId>` 最终要拿到 m3u8/直链。常见三种情况：
    - 直链 m3u8 可直接播 → `url` 返回绝对地址即可；
    - m3u8 需要特定 Referer/UA，或分片带鉴权/跨域 → 源里加代理路由，`url` 返回 `/proxy?url=<编码后的地址>`（需在 `routes` 里注册 `/proxy`），或直接返回 `/proxy?...` 形式的 m3u8 代理入口；
-   - m3u8 内容是 AES-128 加密、分片是相对路径 → 代理里把 m3u8 文本重写为「每行绝对 URL 或 `/proxy?url=...`」（参考 `sources/yeshe.js` 的 m3u8 重写、`sources/cg51.js` 的 `/cg51/proxy`）。
+   - m3u8 内容是 AES-128 加密、分片是相对路径 → 代理里把 m3u8 文本重写为 v2.1.0 直连模式：**https 视频分片直连源站 CDN**，仅 `.m3u8` 子清单、`#EXT-X-KEY`、非 https 的 `#EXT-X-MAP`、http 明文分片改写成 `/proxy?url=...`（参考 `sources/tutorial.js` 的 `rewriteM3u8Text` 与第 5.2 节）。
 
 其它要提前考虑的点：
 
@@ -134,7 +136,7 @@ function decodeHtml(s) { return String(s || "").replace(/&amp;/g, "&").replace(/
 | `GET /detail?id=<vod_id>` | 前端详情页 / 推荐页连刷 | `{ list:[ { vod_id, vod_name, vod_pic, vod_content, vod_remarks, vod_year, vod_area, vod_actor, vod_director, vod_play_from, vod_play_url, episodes?, startIndex } ] }` | **`vod_play_url` 是选集唯一来源**：`"第1集$playId1#第2集$playId2"`（`#` 分集，`$` 前是显示名、后是 `playId`；`playId` 内不要出现 `#` 和 `$`） |
 | `GET /play?id=<playId>` | 前端播放时 | `{ url, episodes?, header?, playId?, id?, ep? }` | `url` 必须非空：m3u8/直链绝对地址，或指向自己路由的相对地址（如 `/proxy?url=...`，须在 `routes` 里） |
 | `GET /search?wd=<关键词>&pg=1` | 前端搜索 | `{ list:[卡片…], page, pagecount, total }` | 无结果返回 `list: []` 即可 |
-| `GET /go/<playId>.m3u8`（壳透传原始 `/go/...` 路径） | 宿主桥接播放（App 内嵌 WebView） | 302 → 真实播放地址（`Location`），或直接返回 m3u8 | 壳会把指向源 Worker 自身的 Location 改写成 `/s/<id>/...`；网页播放器走 `/play`，此接口做上更完整 |
+| `GET /go/<playId>.m3u8`（壳透传原始 `/go/...` 路径） | 宿主桥接播放（App 内嵌 WebView） | 302 → 真实播放地址（`Location`），或直接返回 m3u8 | Location 可写相对或绝对地址（浏览器直连源站；直连失败经壳回退时会补成源站绝对地址）；网页播放器走 `/play`，此接口做上更完整 |
 
 ### 4.1 推荐响应结构（照抄改字段）
 
@@ -194,7 +196,7 @@ const __HANDLERS = {
 
 ## 5. 第四步：实现代理路由（`__ROUTES`）
 
-`__ROUTES` 是 `{ "/路径": async (url, env, ctx) => Response }`；`manifest.routes` 里要列出所有自定义路径，否则壳网关不会把 JSON 里的相对路径改写成 `/s/<id>/...`。
+`__ROUTES` 是 `{ "/路径": async (url, env, ctx) => Response }`；`manifest.routes` 里要列出所有自定义路径：v2.1.0 起前端只把**命中 `manifest.routes`** 的相对路径按源站地址补全（内置源由壳注册根路由），不在 routes 里的相对路径会 404。
 
 ### 5.1 图片代理（必需，供 `imgProxy` 使用）
 
@@ -220,7 +222,7 @@ const __ROUTES = {
 };
 ```
 
-- 前端图片加载失败时会自动回退到 `manifest.imgProxy`（`{url}` 占位符替换为 encodeURIComponent 后的原图 URL）；远程源的 `imgProxy` 壳会自动加上 `/s/<id>` 前缀。
+- 前端图片加载失败时会自动回退到 `manifest.imgProxy`（`{url}` 占位符替换为 encodeURIComponent 后的原图 URL）；v2.1.0 起远程源的 `imgProxy` 由壳补成源站绝对地址（`https://<源地址>/img?url={url}`），浏览器直连源 Worker。
 - `data:` 图片原样返回（见 `demo.js` 的 `/img`）。
 
 ### 5.2 播放代理（m3u8/分片/密钥）
@@ -243,17 +245,49 @@ const __ROUTES = {
 },
 ```
 
-**B. 代理并改写 m3u8（m3u8 含 AES key / 分片相对路径 / 分片也要走源 Worker 时）**：像 `yeshe.js` 那样，在 `/proxy` 里取到 m3u8 文本后逐行改写：
-- 分片行 → 绝对 URL 或 `/proxy?url=<encodeURIComponent(abs)>`；
-- `#EXT-X-KEY` 的 `URI="..."` → 同样改写成绝对/代理地址；
-- 这样经壳网关时所有行都是源 Worker 自身域名或 routes 路径，壳再统一改写成 `/s/<id>/...`，浏览器全程同源。
+**B. 代理并改写 m3u8（v2.1.0 推荐：分片直连 + 清单/key 代理）**：在 `/proxy` 里取到 m3u8 文本后，把 https 视频分片保持为源站绝对地址（浏览器直连 CDN），只把还需要再改写的行改写成源 Worker 的 `/proxy?url=...`：
 
-**壳网关改写规则（写源时按这个对齐）**：
-- 只要字符串以 `entry.url` 或同源 origin 开头（如 `https://xxx.workers.dev/...`），壳就把它替换成 `/s/<id>/...`；
-- 以 `/` 开头且在 `manifest.routes` 白名单内的路径，壳也加上 `/s/<id>` 前缀；
-- m3u8 文本：整段替换源 Worker origin，并处理以 `/` 开头且在 routes 内的行与 `URI="/..."`；
-- 302 Location：指向源 Worker 自身或同源路径的也会被改写；
-- 其它外部域名（例如图片 CDN、第三方视频 CDN）保持不变，浏览器直连。
+```js
+function rewriteM3u8Text(text, baseUrl, origin) {
+  const PREFIX = "/proxy?url=";
+  const proxyFor = (abs) => origin + PREFIX + encodeURIComponent(abs);
+  return String(text || "").split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t.charAt(0) === "#") {
+      if (/^#EXT-X-KEY/i.test(t)) {
+        return line.replace(/URI="([^"]+)"/g, (m, u) => 'URI="' + proxyFor(absUrl(decodeHtml(u), baseUrl)) + '"');
+      }
+      if (/^#EXT-X-MAP/i.test(t)) {
+        return line.replace(/URI="([^"]+)"/g, (m, u) => {
+          const abs = absUrl(decodeHtml(u), baseUrl);
+          return 'URI="' + (/^https:/i.test(abs) ? abs : proxyFor(abs)) + '"';
+        });
+      }
+      return line;
+    }
+    const abs = absUrl(t, baseUrl);
+    if (/\.m3u8(?:$|[?#])/i.test(abs) || !/^https:/i.test(abs)) return proxyFor(abs);
+    return abs; // https 视频分片直连源站 CDN
+  }).join("\n");
+}
+// 调用：rewriteM3u8Text(txt, t.toString(), url.origin)
+```
+
+- 分片行：https 且不是 `.m3u8` → **直连源站 CDN**（不消耗 Worker 请求）；`.m3u8` 子清单 / http 明文分片 → `origin + /proxy?url=...`；
+- `#EXT-X-KEY` 的 `URI="..."` → 走 `/proxy?url=...`（AES key 常校验 Referer/UA，一集通常 1 个 key，代价极低）；
+- `#EXT-X-MAP` 的 `URI="..."` → https 直连，否则代理；
+- 完整模板见 `sources/tutorial.js` 的 `rewriteM3u8Text` 与 `docs/quota-optimization.md` 第 4 节。
+
+**如果源站 CDN 校验 Referer/UA，分片不能直连**：把分片分支改成 `return proxyFor(abs);`（全部分片走源 Worker 代理，旧行为，会按分片消耗 Worker 请求额度）。
+
+**壳/前端地址改写规则（v2.1.0，写源时按这个对齐）**：
+- 源返回的自身绝对地址（如 `https://juhe-src-xxx.pages.dev/proxy?url=...`）**原样保留**，浏览器直连源 Worker；
+- 以 `/` 开头且在 `manifest.routes` 白名单内的路径，补成 `entry.url + 原路径`（前端 `absRemoteData` / 壳 `rewriteRemoteUrl` 都会补）；
+- m3u8 文本：保留源站绝对地址，仅把以 `/` 开头的相对行与 `URI="/..."` 补成源站绝对地址；
+- 302 Location：相对路径补成源站绝对地址；绝对地址原样保留；
+- 其它外部域名（图片 CDN、视频 CDN）保持不变，浏览器直连；
+- `/s/<id>/...` 同源网关仍可手动访问，作为旧源兼容与直连失败回退。
 
 ---
 
@@ -266,7 +300,7 @@ const __ROUTES = {
 node tools/source_check.mjs --file sources/mysrc.js
 ```
 
-它会起一个临时本地 HTTP 服务加载源文件，逐项检查：`/source.json` 清单合法性（id/api/字段长度/routes 与 imgProxy 一致性/secs key）、OPTIONS CORS、`/health`、`/stats`、`/home`、`/category`（含换 type/sort 重试取到第一条卡片）、`/detail`（vod_play_url 能否解析出选集）、`/play`（url 形态、m3u8 是否可访问、m3u8 分片/key 是否相对路径）、`/search`、`/go`。最后输出 `通过 / 警告 / 失败` 统计，有失败时退出码 1。
+它会起一个临时本地 HTTP 服务加载源文件，逐项检查：`/source.json` 清单合法性（id/api/字段长度/routes 与 imgProxy 一致性/secs key）、OPTIONS CORS 与 GET `Access-Control-Allow-Origin`（浏览器直连必需）、`/health`、`/stats`、`/home`、`/category`（含换 type/sort 重试取到第一条卡片）、`/detail`（vod_play_url 能否解析出选集）、`/play`（url 形态、m3u8 是否可访问、分片是否直连 CDN 或仍经代理、key URI 是否相对路径）、`/search`、`/go`。最后输出 `通过 / 警告 / 失败` 统计，有失败时退出码 1。
 
 ### 6.2 检查已部署的源（Pages / Worker 均可）
 
@@ -380,7 +414,7 @@ Workers & Pages → 创建 → Worker → 编辑代码 → 把 `sources/mysrc.js
 | --- | --- | --- |
 | 地址 | `https://juhe-src-<id>.pages.dev`（无需自备子域） | `https://juhe-src-<id>.<你的子域>.workers.dev` |
 | 国内直接访问 | 一般可直连（推荐） | 常被 DNS 污染/阻断，本机直连和远程自检不方便 |
-| 壳内使用 | 一样（壳服务端抓取 + `/s/<id>/...` 同源网关） | 一样 |
+| 壳内使用 | 一样（浏览器直连源 Worker；不可达时回退壳网关 `/s/<id>/...`） | 一样（`workers.dev` 在部分网络不可直连，影响直连播放，优先方案 A） |
 | 迭代更新 | `wrangler pages deploy ...`，或控制台「创建新部署」重拖 | `wrangler deploy`，或控制台重新粘贴部署 |
 | 手动部署载体 | 拖文件夹 / zip（`_worker.js`） | 在 Worker 编辑器粘贴整份代码 |
 
@@ -430,11 +464,13 @@ curl "https://<你的壳域名>.pages.dev/category?src=mysrc&tid=duanju&pg=1&sor
 curl "https://<你的壳域名>.pages.dev/detail?src=mysrc&id=<vod_id>"
 # 3) 播放（用 vod_play_url 里第一条 playId）
 curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
-# 4) 拿返回的 url：应已被改写成 /s/mysrc/... 形式（若源返回的是自身 Worker 地址/相对路由）
-# 5) 取 m3u8 并抽查首条分片、若有 AES 则抽查 key URI，都应返回 200
+# 4) 拿返回的 url：应为源站绝对地址（如 https://juhe-src-mysrc.pages.dev/proxy?url=... 或 CDN 直链；
+#    若源返回相对路由，前端直连时会补成 源地址 + 路由）
+# 5) 取 m3u8 并抽查首条分片：应直连 CDN 绝对地址（不消耗 Worker 请求）；
+#    若有 AES，key URI 应指向源站 /proxy?url=...；两者都应返回 200
 ```
 
-导入后壳的 `/api/sources` 里该源 `imgProxy` 应形如 `/s/mysrc/img?url={url}`（源里写的是 `/img?url={url}` 时）。
+导入后壳的 `/api/sources` 里该源 `imgProxy` 应形如 `https://juhe-src-mysrc.pages.dev/img?url={url}`（源里写的是 `/img?url={url}` 时，v2.1.0 起补成源站绝对地址；`/s/mysrc/img?url={url}` 仅出现在旧版壳回退模式）。
 
 ---
 
@@ -479,7 +515,7 @@ curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
 | 首页有内容但详情无选集 | `detail.list[0].vod_play_url` 缺失或格式不对（必须 `名称$playId#名称$playId`） |
 | 点击播放无反应/一直加载 | `/play` 返回的 `url` 为空或 404；若返回 `/proxy?...`，检查 `routes` 是否包含 `/proxy`、`/proxy` 是否实现 |
 | 封面裂图 | 源返回的 `vod_pic` 外链在浏览器被拦：把 `imgProxy` 指向已实现的 `/img?url={url}` 路由（并加入 `routes`），前端加载失败会自动改走图片代理 |
-| 网页播放 403 / 分片 404 | 源站校验 Referer/UA；或 m3u8 内分片/key 是相对路径未改写；在源内统一代理并改写为绝对 URL 或 `/proxy?url=...` |
+| 网页播放 403 / 分片 404 | 源站校验 Referer/UA；或 m3u8 内分片/key 是裸相对路径未改写；直连模板下若分片直连被 CDN 拦，把分片改回 `/proxy?url=...` 走源内代理（参考 5.2 的 B 节） |
 | 浏览器能开壳但播放/封面请求 workers.dev 失败 | 源返回了指向自身 Worker 的绝对地址且壳没改写到：确认源返回的地址前缀等于壳保存的源地址 origin；或直接在源里返回 `/proxy?...` 相对路由（需在 `routes` 中） |
 | 改了 manifest 壳里没变化 | 壳 KV 缓存了导入时的清单快照：`POST /api/sources/refresh` 或删掉重导 |
 | 重启壳后导入源消失 | 壳没绑 KV（`/health` 里 `"kv":false`）：绑定 KV 变量名 `SOURCES` 后重新部署，再导入一次 |
@@ -492,6 +528,7 @@ curl "https://<你的壳域名>.pages.dev/play?src=mysrc&id=<playId>"
 - [ ] `GET /source.json`、`GET /health`、`OPTIONS` 正常，`/health` 返回 `ok:true`
 - [ ] `/category` 三种 `sort` × 至少一个 `type` 有数据或合理空列表，卡片字段齐全
 - [ ] `/detail` 的 `vod_play_url` 能解析出分集，`/play` 返回的 `url` 可拉到 m3u8
-- [ ] m3u8 内分片与 AES key（若有）经壳 `/s/<id>/...` 取回 200 且 `Content-Type` 合理
+- [ ] m3u8 内 https 分片直连源站 CDN 返回 200 且 `Content-Type` 合理（仍走 `/proxy?url=...` 或 `/s/<id>/...` 说明额度优化未生效）；AES key（若有）经源 `/proxy?url=...` 返回 200 的 16 字节
+- [ ] 源响应的 JSON、`/play`、`/proxy`、`/img` 都带 `Access-Control-Allow-Origin: *`（浏览器直连必需）
 - [ ] 在壳里导入成功，换源列表出现该源，实际点播可播放
 - [ ] 壳 `/health` 的 `kv:true`，刷新页面/重新部署后源仍在（KV 持久化生效）

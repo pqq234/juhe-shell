@@ -25,7 +25,7 @@
 
 /*__FRONTEND_HTML__*/
 
-const SHELL_VERSION = "2.0.0";
+const SHELL_VERSION = "2.1.0";
 const SOURCE_API_VERSION = 1;
 const DEFAULT_SRC = "demo";
 const SRC_ALIAS = {};
@@ -331,28 +331,23 @@ async function resolveAll(env) {
 }
 
 /* 返回给前端 / API 的公开描述（远程源的相对 imgProxy 自动补成绝对地址） */
-/* ---------- 远程源同源化：把远程 Worker 自引用的地址改写为壳网关 /s/<id>/... ----------
- * 远程源部署在 *.workers.dev 等域名上时，浏览器直连这些域名可能不可达；壳在返回
- * JSON / m3u8 / 302 时把「指向远程源自身」的 URL 统一改写为同源网关路径，浏览器只访问壳域名。 */
+/* ---------- 远程源直连（v2.1.0）：地址保持源站绝对地址，壳不再折回 /s/<id>/ 网关 ----------
+ * 浏览器直接访问源 Worker（源开 CORS *），封面/接口/播放只打源站一次；相对 routes 路径补成源站绝对地址。
+ * /s/<id>/... 同源网关仍保留，作为旧源兼容与直连失败时的回退通道。 */
 function gatewayPrefix(entry) {
   return "/s/" + encodeURIComponent(entry.manifest.id);
 }
 function rewriteRemoteUrl(entry, raw) {
+  /* 远程源地址直连：相对路径按「源路由」补成源站的绝对地址，不再折回壳网关 /s/<id>/，
+     让浏览器直接访问源 Worker（源已开 CORS），壳只负责页面与源管理，省掉壳的转发请求 */
   if (typeof raw !== "string" || !raw) return raw;
   const base = entry.url.replace(/\/+$/, "");
-  if (raw === base || raw.indexOf(base + "/") === 0 || raw.indexOf(base + "?") === 0) {
-    return gatewayPrefix(entry) + raw.slice(base.length);
-  }
-  let origin = "";
-  try { origin = new URL(entry.url).origin; } catch (e) {}
-  if (origin && (raw === origin || raw.indexOf(origin + "/") === 0 || raw.indexOf(origin + "?") === 0)) {
-    return gatewayPrefix(entry) + raw.slice(origin.length);
-  }
+  if (raw === base || raw.indexOf(base + "/") === 0 || raw.indexOf(base + "?") === 0) return raw;
   if (raw.charAt(0) === "/" && raw.charAt(1) !== "/" && raw.indexOf("/s/") !== 0) {
     const p = raw.split(/[?#]/)[0];
     const routes = (entry.manifest && entry.manifest.routes) || [];
     for (const r of routes) {
-      if (p === r || p.indexOf(r + "/") === 0) return gatewayPrefix(entry) + raw;
+      if (p === r || p.indexOf(r + "/") === 0) return base + raw;
     }
   }
   return raw;
@@ -370,14 +365,11 @@ function rewriteRemoteValue(entry, val) {
   return val;
 }
 function rewriteM3u8(entry, text) {
-  const id = encodeURIComponent(entry.manifest.id);
-  let origin = "";
-  try { origin = new URL(entry.url).origin; } catch (e) {}
-  let out = String(text || "");
-  if (origin) out = out.split(origin).join("/s/" + id);
+  /* 远程源的 m3u8 不再把源地址改写成 /s/ 网关：分片/key/子清单都保持源站绝对地址直连 */
+  const out = String(text || "");
   return out.split("\n").map(function (line) {
     const t = line.trim();
-    if (t && t.charAt(0) === "/" && t.indexOf("/s/") !== 0) {
+    if (t && t.charAt(0) === "/" && t.charAt(1) !== "/" && t.indexOf("/s/") !== 0) {
       const mapped = rewriteRemoteUrl(entry, t);
       if (mapped !== t) return line.replace(t, mapped);
     }
@@ -389,8 +381,8 @@ function publicSource(entry) {
   const m = entry.manifest;
   let imgProxy = m.imgProxy || "/proxy?url={url}";
   if (entry.kind !== "builtin") {
-    /* 远程源的图片回退代理走壳的同源网关 /s/<id>/...，浏览器只访问壳域名 */
-    if (imgProxy.charAt(0) === "/") imgProxy = gatewayPrefix(entry) + imgProxy;
+    /* 远程源的图片回退代理补成源站绝对地址，浏览器直连源 Worker */
+    if (imgProxy.charAt(0) === "/") imgProxy = entry.url.replace(/\/+$/, "") + imgProxy;
     else imgProxy = rewriteRemoteUrl(entry, imgProxy);
   }
   return {

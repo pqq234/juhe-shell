@@ -1,6 +1,6 @@
 # 聚合影视 · 壳（juhe-shell）
 
-> 壳源分离的 Cloudflare Pages 影视聚合框架：**空壳部署 + 页面导入远程源 Worker + KV 长期保存 + 同源网关代理**。
+> 壳源分离的 Cloudflare Pages 影视聚合框架：**空壳部署 + 页面导入远程源 Worker + KV 长期保存 + 远程源直连（同源网关兜底）+ m3u8 分片直连**。
 > 仓库只包含「壳 + 协议文档 + 示例源 + 工具」，**不内置任何第三方站点采集源**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -24,10 +24,11 @@
 - **远程源（一个源 = 一个独立 Worker）**：源是完整的 ES Module Worker（`export default { manifest, handlers, routes, fetch }`），复制整份代码到 Cloudflare Worker 即可部署，无需构建。
 - **页面管理源**：顶栏「换源 → ＋ 导入源」，支持粘贴源 Worker 地址、源包 JSON、订阅合集 JSON、本地 `.json` 文件；源条目右侧 `✕` 可移除。
 - **KV 长期保存**：绑定 KV 命名空间（变量名 `SOURCES`）后，导入/移除的源写入 `sources_state`，重新部署或换节点不丢失。
-- **同源网关**：`/s/<id>/...` 代理远程源并改写其中的 `imgProxy`、图片地址、m3u8 分片/密钥 URI 和 302 `Location`，浏览器全程只访问壳域名。
+- **远程源直连 + 网关兜底**：已导入的远程源由浏览器直连源 Worker（列表/分类/详情/播放/封面），壳只负责页面与源管理；直连失败时自动回退壳的 `/s/<id>/...` 同源网关。
+- **额度优化（m3u8 分片直连）**：https 视频分片由播放器直连源站 CDN，只有 m3u8 子清单、AES 密钥和非 https 分片继续走源 Worker 代理；一个源 = 一个 Worker 的调用量从「每片一次」降到「每集 2~3 次」，KV 也只在打开页面/改源时读取。详见 [docs/quota-optimization.md](docs/quota-optimization.md)。
 - **可选口令**：设置 `ADMIN_TOKEN` 后，导入/移除/刷新需要管理口令。
 - **可选内置源**：把源放进 `sources/` 并写入 `sources/index.json`，`node build.mjs` 即可打成内置源单文件 `_worker.js`。
-- **示例源 + 自检脚本**：`sources/demo.js`（零依赖最小模板）、`sources/tutorial.js`（源开发教程成品）、`tools/source_check.mjs`（15 项一键自检）。
+- **示例源 + 自检脚本**：`sources/demo.js`（零依赖最小模板）、`sources/tutorial.js`（源开发教程成品）、`tools/source_check.mjs`（16 项一键自检）。
 
 ---
 
@@ -35,23 +36,25 @@
 
 ```
 浏览器
-  │  只访问壳域名  https://<your-shell>.pages.dev
+  │  页面 / 源管理：访问壳域名 https://<your-shell>.pages.dev
+  │  列表 / 分类 / 详情 / 播放 / 封面：直连源域名（失败回退壳 /s/<id>/...）
+  │  视频分片：直连源站 CDN（m3u8 子清单 / AES key 仍走源 Worker）
   ▼
 ┌──────────────────── 壳（Cloudflare Pages，单文件 _worker.js）────────────────────┐
-│  /                     前端 SPA（注入当前源清单）                                  │
+│  /                     前端 SPA（注入当前源清单，远程源 imgProxy 为源站绝对地址）  │
 │  /api/sources*         源管理（导入 / 移除 / 刷新，KV SOURCES 持久化）              │
-│  /s/<id>/...           同源网关：代理远程源并改写 URL / m3u8 / 302                 │
-│  /home /category ...   标准数据接口 ?src=<id>（内置源进程内调用，远程源转发）       │
+│  /s/<id>/...           同源网关（兼容 / 直连失败回退；v2.0.0 的默认通道）           │
+│  /home /category ...   标准数据接口 ?src=<id>（直连失败时回退转发远程源）           │
 │  /health /hls.js       健康检查、播放器依赖                                        │
 └──────────────────────────────────────┬──────────────────────────────────────────┘
-                                       │ 反向代理 / 源网关
+                                       │ 各源统一约定：响应带 CORS *
                                        ▼
-                源（两种部署方案任选）
+                源（两种部署方案任选，需浏览器可直连：推荐 pages.dev）
                   A：Pages Functions  https://juhe-src-<id>.pages.dev
                   B：Worker           https://juhe-src-<id>.<subdomain>.workers.dev
                   GET /source.json  → manifest（壳据此校验并登记）
                   /home /category /detail /play /search /go/... /stats
-                  /img /proxy 等自定义 routes
+                  /img /proxy 等自定义 routes（m3u8/key 代理，分片直连源站）
 ```
 
 细节见 [docs/architecture.md](docs/architecture.md)。
@@ -83,6 +86,7 @@ juhe-shell/
 │  ├─ source-protocol.md       源协议 api=1 规范
 │  ├─ source-workflow.md       源开发流程（从 0 到上线）
 │  ├─ source-tutorial.md       源开发教程（零基础实操版）
+│  ├─ quota-optimization.md    额度优化方案（远程源直连 + 分片直连）
 │  └─ deploy.md                部署与常见问题
 └─ package.json                脚本：npm run build / npm run check
 ```
@@ -119,7 +123,7 @@ Cloudflare Dashboard → Workers & Pages → 你的 Pages 项目 → **Settings 
 
 ```bash
 curl https://<your-shell>.pages.dev/health
-# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":true}
+# {"ok":true,"name":"聚合影视-壳","version":"2.1.0","builtin":0,"kv":true}
 ```
 
 `"kv":true` 表示持久化已生效；`kv:false` 说明 KV 没绑上或没重新部署。
@@ -215,7 +219,7 @@ curl -X POST "$SHELL/api/sources/remove"  -H 'content-type: application/json' -d
 
 ```bash
 curl https://<your-shell>.pages.dev/health
-# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":true}
+# {"ok":true,"name":"聚合影视-壳","version":"2.1.0","builtin":0,"kv":true}
 
 curl https://<your-shell>.pages.dev/api/sources
 # {"api":1,"list":[...],"default":"...","kv":true,"packs":false,"hasToken":false}
@@ -232,7 +236,7 @@ curl https://<your-shell>.pages.dev/api/sources
 4. 重新导入一次源，之后导入/移除会写入 KV 的 `sources_state` 键，重新部署和换节点都不会丢。
 
 > 如果是把 `_worker.js` 当普通 Worker 部署，则在 Worker 的 **Settings → Bindings** 里添加 KV namespace，变量名同样是 `SOURCES`，保存后重新部署。
-> KV 免费额度：读 10 万次/天、写/删 1000 次/天、存储 1 GB。壳每次接口/网关请求读一次 KV，个人自用完全够用；导入/移除才写入，几乎不消耗写额度。
+> KV 免费额度：读 10 万次/天、写/删 1000 次/天、存储 1 GB。v2.1.0 起远程源直连，壳只在打开页面（注入源清单）、`/api/sources` 和直连失败回退时各读一次 KV——一次浏览/播放通常只产生 1 次读取；导入/移除/刷新才写入（每次 1 次），几乎不消耗写额度。详见 [docs/quota-optimization.md](docs/quota-optimization.md)。
 
 **实在不想绑 KV 的替代方案**
 
@@ -251,7 +255,7 @@ curl https://<your-shell>.pages.dev/api/sources
 | POST | `/api/sources/remove` | body `{"id":"demo"}`；内置源与 `SOURCE_PACKS` 预置源不可移除 |
 | POST | `/api/sources/refresh` | body `{}`；重新拉取所有导入源的 `source.json` 并更新清单 |
 | GET | `/sources` | 当前源清单（同 `/api/sources` 的简版） |
-| GET | `/s/<id>/<path>` | 同源网关：转发到该源 Worker 的 `<path>`，并改写响应中的源自身地址 |
+| GET | `/s/<id>/<path>` | 同源网关（兼容/回退）：转发到该源 Worker 的 `<path>`，把相对 `routes` 地址补成源站绝对地址 |
 | GET | `/health` | 壳健康检查（含 `builtin`、`kv`、`version`） |
 
 `/home`、`/category`、`/detail`、`/play`、`/search`、`/go/*`、`/stats` 均通过 `?src=<id>` 指定源；缺省用默认源，找不到时回落到首个可用源。没有任何源时返回 `503 {"error":"没有可用的数据源"}`。
@@ -352,7 +356,7 @@ node build.mjs
 
 ```bash
 curl https://<your-shell>.pages.dev/health
-# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":3,"kv":true}
+# {"ok":true,"name":"聚合影视-壳","version":"2.1.0","builtin":3,"kv":true}
 
 curl https://<your-shell>.pages.dev/api/sources
 # list 中内置源带 "builtin": true
@@ -370,20 +374,23 @@ curl -X POST https://<your-shell>.pages.dev/api/sources/remove \
 | 远程源（页面导入 + KV `SOURCES`） | KV `sources_state` | 不用，页面或接口导入/移除即可 | 经常换源、多设备共用同一份源列表 |
 | `SOURCE_PACKS` 环境变量 | Cloudflare 环境变量 | 要改环境变量（不必改代码） | 预置固定源、不希望被页面误删 |
 
-> 内置源的自定义 `routes`（如 `/img`、`/proxy`）由壳在根路径按清单注册，浏览路径是 `https://<壳>/img` 而不是 `/s/<id>/img`；远程源的同一路由走 `/s/<id>/img` 同源网关。更多细节见 [docs/deploy.md](docs/deploy.md) 与 [docs/architecture.md](docs/architecture.md)。
+> 内置源的自定义 `routes`（如 `/img`、`/proxy`）由壳在根路径按清单注册，浏览路径是 `https://<壳>/img` 而不是 `/s/<id>/img`；远程源的同一路由在 v2.1.0 起直接访问源域名 `https://<源>/img`（壳返回源站绝对地址），`/s/<id>/img` 同源网关仅作兼容与回退。更多细节见 [docs/deploy.md](docs/deploy.md) 与 [docs/architecture.md](docs/architecture.md)。
 
 ---
 
-## 同源网关做了什么
+## 远程源直连与兼容网关
 
-远程源返回的地址如果指向源 Worker 自身（基于 `entry.url` / 同源 origin），壳会改写成 `/s/<id>/...`：
+v2.1.0 起，壳不再把远程源地址改写成 `/s/<id>/...`，默认由浏览器**直连源 Worker**：
 
-- JSON 中的字符串字段（如 `vod_pic`、`url`、`imgProxy`、`playUrl` 等）
-- m3u8 播放列表中的分片、子列表、`#EXT-X-KEY` 的 `URI="..."`
-- 302 响应的 `Location`
-- `imgProxy` 字段（如 `/img?url={url}`）按源前缀改写为 `/s/<id>/img?url=...`
+- 页面注入的源清单里，远程源 `url` 原样保留，`imgProxy` 补成源站绝对地址（如 `https://juhe-src-xxx.pages.dev/img?url={url}`）；
+- 前端 `api()` 对远程源直接请求 `源地址 + /home|/category|/detail|/play|/search|/stats`，并用 `absRemoteData()` 把返回 JSON 里以 `/` 开头的相对路径（封面、播放地址等）按源地址补全；网络失败或 5xx 自动回退壳的 `/home?src=...` 转发；
+- 壳的 `proxyRemote()` / `rewriteM3u8()` 继续保留，但输出的是**源站绝对地址**（相对 `routes` 路径补成 `源地址 + 路径`），所以即使走回退，浏览器后续仍直连源 Worker；
+- `/s/<id>/<rest>` 同源网关保持不变，可手动访问、排错或作为旧源兼容入口；
+- 源里的 https m3u8 分片请按 [docs/quota-optimization.md](docs/quota-optimization.md) 的模板直接输出 CDN 地址，只有子清单 / AES 密钥 / 非 https 分片走源内代理。
 
-这样浏览器只和壳域名通信，跨域、Referer、混合内容问题都收敛在壳侧。
+这样一次数据请求从「壳 1 次 + 源 1 次」变成只打源 1 次；封面只打源 1 次；分片直连 CDN 后不再消耗任何 Worker 请求。额度口径与实测见 [docs/quota-optimization.md](docs/quota-optimization.md)。
+
+> 前提：源域名能被浏览器直连且响应带 `Access-Control-Allow-Origin: *`。`*.pages.dev` 一般可用；`*.workers.dev` 在部分网络会被阻断——此时数据接口能自动回退壳代理，但播放地址里的源域名仍需可达，建议源统一用 Pages Functions（方案 A）部署。
 
 ---
 
@@ -406,6 +413,15 @@ KV 绑定变量名必须是 `SOURCES`，保存后要 Retry 一次部署才生效
 
 **导入时提示「源清单 id 不合法」？**
 `manifest.id` 需为 2–24 位小写字母、数字、`-`、`_`，且以字母或数字开头。
+
+**为什么封面/播放地址是 `https://juhe-src-xx.pages.dev/...` 而不是壳域名？**
+v2.1.0 的「远程源直连」优化：浏览器直接访问源 Worker，壳只负责页面与源管理，用来省掉壳→源的双跳请求。源响应带 `Access-Control-Allow-Origin: *`，跨域正常。若源域名不可达，把源改为 Pages Functions（`*.pages.dev`）部署即可。
+
+**升级到 v2.1.0 后怎么确认优化生效？**
+打开浏览器 Network 面板：列表/详情/播放请求的域名应是源域名（`*.pages.dev`），m3u8 里的分片应是 CDN 域名而不是 `*.pages.dev`。若 m3u8 分片仍是源域名或 `/proxy?url=...`，说明该源还是旧版改写，按 [docs/quota-optimization.md](docs/quota-optimization.md) 第 4 节更新源模板并重新部署。
+
+**怎么算额度消耗变少了？**
+一次页面打开只产生 1 次壳的 KV 读取；每个接口只打源 1 次；一集播放的分片直连 CDN 不计数，仅剩 m3u8 入口 + AES key 约 2~3 次源调用。详细对比见 [docs/quota-optimization.md](docs/quota-optimization.md)。
 
 ---
 

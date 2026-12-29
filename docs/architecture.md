@@ -6,13 +6,13 @@
 
 | 部分 | 运行位置 | 职责 |
 | --- | --- | --- |
-| **壳（Shell）** | Cloudflare Pages，单文件 `_worker.js` | 前端页面、源清单管理、KV 持久化、请求分发、同源网关代理 |
+| **壳（Shell）** | Cloudflare Pages，单文件 `_worker.js` | 前端页面、源清单管理、KV 持久化、请求分发（远程源直连）+ 同源网关兜底 |
 | **源（Source）** | 每个源一个独立 Cloudflare Worker | 对接自己的上游数据，按 `api=1` 协议返回标准 JSON / 播放地址 / 图片与流代理 |
 
 壳与源之间只有两条契约：
 
 1. **清单契约**：壳读取 `<源地址>/source.json` 得到 `manifest`（id、名称、选项组、`imgProxy`、`routes`）。
-2. **接口契约**：壳把 `/home` `/category` `/detail` `/play` `/search` `/go/*` `/stats` 及 `routes` 转发给源，源返回规定形状的数据。
+2. **接口契约**：源按 `api=1` 协议提供 `/home` `/category` `/detail` `/play` `/search` `/go/*` `/stats` 及 `routes`；v2.1.0 起浏览器默认直连源 Worker（源需带 CORS `*`），壳只在直连失败时回退转发，`/s/<id>/...` 网关仅作兼容/回退。
 
 因此壳可以保持「空壳」：没有任何内置源时也能部署，用户在页面里导入源 Worker 地址即可使用。
 
@@ -80,32 +80,33 @@ GET /home?src=demo
 
 没有任何可用源时返回 `503 {"error":"没有可用的数据源"}`。
 
-### 4. 同源网关（`/s/<id>/<rest>`）
+### 4. 远程源直连（v2.1.0 默认）与同源网关（兼容/回退）
 
-远程源可能返回指向自己域名的地址（图片、m3u8、分片、密钥、302 跳转）。如果浏览器直接访问源域名，会带来跨域、Referer 校验、混合内容等问题。壳用网关把它统一收敛到壳域名：
+v2.1.0 起把默认链路从「浏览器 → 壳 → 源」改成「浏览器 → 源」，壳只承担页面、源管理与失败回退：
 
 ```
-浏览器 → https://<shell>/s/demo/img?url=...
-              │
-              ▼
-         远程源 Worker  https://demo.xxx.workers.dev/img?url=...
-              │
-              ▼
-         proxyRemote() 按响应类型改写后返回
+浏览器 ── 页面 /api/sources ──▶ 壳（KV 读取仅发生在这里或回退时）
+浏览器 ── /home /category /detail /play /search /stats、封面 imgProxy ──▶ 源 Worker（直连，1 次调用）
+浏览器 ── m3u8 子清单 / AES key ──▶ 源 Worker /proxy?url=...
+浏览器 ── https 视频分片 ──▶ 源站 CDN（不经过任何 Worker）
+浏览器 ── 直连失败时 ──▶ 壳 /home?src=...（proxyRemote 转发）或 /s/<id>/...（网关）
 ```
 
-`proxyRemote()` 的改写规则：
+壳里的改写规则（`publicSource` / `rewriteRemoteUrl` / `rewriteM3u8`）：
 
-| 响应类型 | 改写内容 |
+| 位置 | v2.1.0 行为 |
 | --- | --- |
-| `application/json` | 递归遍历 JSON，把指向源自身 origin（`entry.url`）的绝对 URL 改成 `/s/<id>/...`；把相对路径形式的源内路由（`/img?url=`、`/proxy?url=` 等，且以 `{url}` 占位或匹配 `routes`）前加 `/s/<id>` |
-| `application/vnd.apple.mpegurl` / `audio/mpegurl` / 文本中含 `#EXTM3U` | 逐行改写分片、子播放列表的绝对 URL；改写 `#EXT-X-KEY` / `#EXT-X-MAP` 的 `URI="..."`；相对路径基于请求 URL 解析 |
-| 3xx 跳转 | 若 `Location` 指向源自身 origin 或相对路径，改写为 `/s/<id>/...` |
-| 其他（二进制图片、TS 分片等） | 原样流式返回，保留状态码与关键响应头 |
+| `publicSource()` 的远程 `imgProxy` | 相对路径（如 `/img?url={url}`）补成源站绝对地址 `entry.url + imgProxy` |
+| `rewriteRemoteUrl(entry, raw)` | 不再把 `entry.url` / 同源 origin 改写成 `/s/<id>/...`；以 `/` 开头且命中 `manifest.routes` 的相对路径 → `entry.url + raw`；外部地址原样返回 |
+| `rewriteM3u8(entry, text)` | 保留源站绝对地址；仅把以 `/` 开头的相对行与 `URI="/..."` 经 `rewriteRemoteUrl` 补成源站绝对地址 |
+| `proxyRemote()`（直连失败回退 + `/s/<id>/...` 网关） | JSON 走 `rewriteRemoteValue()`、m3u8 走 `rewriteM3u8()`、302 `Location` 走 `rewriteRemoteUrl()`；输出的都是源站绝对地址；其它二进制原样流式透传 |
+| 前端 `api()` / `absRemoteData()` | 远程源直接 `fetch(src.url + path + qs)`；返回 JSON 里以 `/` 开头的相对路径按 `src.url` 补全；网络失败/5xx 回退壳转发接口 |
 
-`publicSource()` 还会把远程源的 `imgProxy` 从 `/img?url={url}` 改写成 `/s/<id>/img?url={url}`，前端拿到的就是同源地址。
+`/s/<id>/<rest>` 网关代码与行为保留不变（仍会把请求转发给 `entry.url + rest` 并保留 CORS 头），但默认链路不再经过它：可手动访问排错、兼容旧客户端/旧源。
 
-内置源的 `routes` 则由壳在根路径按清单声明注册（`BUILTIN_ROUTES`），不经过 `/s/<id>/` 网关。
+内置源的 `routes` 仍由壳在根路径按清单声明注册（`BUILTIN_ROUTES`），不经过 `/s/<id>/` 网关。
+
+> 额度收益：一次数据请求从壳+源 2 次调用降为源 1 次；分片直连 CDN 后 0 次调用；KV 读取仅在页面打开（注入源清单）、`/api/sources`、回退时发生。完整方案见 [quota-optimization.md](quota-optimization.md)。
 
 ---
 

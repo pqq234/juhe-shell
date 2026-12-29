@@ -34,7 +34,7 @@ export default {
 | `desc` | string | 否 | 简介（≤ 140 字符） |
 | `version` | string | 否 | 源版本，如 `"1.0.0"` |
 | `author` | string | 否 | 作者 |
-| `imgProxy` | string | 否 | 图片回退代理模板，缺省 `"/proxy?url={url}"`。远程源可写相对路径（壳自动加 `/s/<id>` 前缀）或绝对地址。 |
+| `imgProxy` | string | 否 | 图片回退代理模板，缺省 `"/proxy?url={url}"`。远程源可写相对 `routes` 路径（壳补成源站绝对地址 `https://<源地址>/img?url={url}`）或绝对地址。 |
 | `routes` | string[] | 否 | 自定义路由路径数组，必须以 `/` 开头，如 `["/img", "/proxy"]`。仅根路径（不含查询串）匹配。 |
 | `types` | `{v,label}[]` | 否 | 分类筛选项；缺省回退壳内置默认值 |
 | `sorts` | `{v,label}[]` | 否 | 排序项 |
@@ -120,17 +120,27 @@ export default {
 - `vod_play_url` 是选集的核心格式：`第N集$playId` 用 `#` 连接；`playId` 原样传给 `/play?id=<playId>`。
 - `episodes` 是可选的更结构化版本，前端若存在会优先使用或用于选集展示。
 
-### /play 的 URL 形态约定
+### /play 的 URL 形态约定（v2.1.0 直连模式）
 
-- **外部绝对地址**（`https://cdn.example.com/...m3u8`）：前端直接播放，壳不改写（有跨域/防盗链时请改走源内代理）。
-- **源内相对路径**（`/proxy?url=...`、`/img?url=...`）：路径必须出现在 `manifest.routes` 中；远程源部署时壳网关会自动加上 `/s/<id>` 前缀；内置源由壳注册根路由。
-- **源 Worker 自身域名的绝对地址**：壳网关会改写为 `/s/<id>/...`，但更推荐在源内直接返回相对 `routes` 路径。
+v2.1.0 起浏览器默认**直连源 Worker**（壳只负责页面与源管理，`/s/<id>/...` 网关仅作兼容/回退），所以：
+
+- **外部绝对地址**（`https://cdn.example.com/...m3u8`）：前端直接播放（有跨域/防盗链时请改走源内代理）。
+- **源内相对路径**（`/proxy?url=...`、`/img?url=...`）：路径必须出现在 `manifest.routes` 中；前端 `absRemoteData()` / 壳 `rewriteRemoteUrl()` 会补成 `源地址 + 路径`（内置源由壳注册根路由）。
+- **源 Worker 自身域名的绝对地址**：原样保留，浏览器直连源 Worker。
+- 源响应（JSON、`/play`、`/proxy`、`/img`）必须带 `Access-Control-Allow-Origin: *`，否则浏览器直连会被跨域拦截。
 
 ### m3u8 与资源代理（routes）
 
-源可以自行实现 `/proxy?url=<encoded>`：拉取上游 m3u8，把其中的分片、子列表、`#EXT-X-KEY` 的 `URI` 改写成 `https://<源自身域名>/proxy?url=...`（或相对 routes 路径），再由壳网关统一转成 `/s/<id>/proxy?...`。
+源可以自行实现 `/proxy?url=<encoded>`：拉取上游 m3u8 后按 **v2.1.0 直连模板** 改写：
 
-注意：如果 m3u8 由源 Worker 自己返回且其中是**裸相对路径**（如 `seg-1.ts`），壳网关无法正确归属，必须改写成绝对 URL 或 `/proxy?url=...`；`tools/source_check.mjs` 会对这种形态给出 WARN。
+- **https 视频分片** → 保持源站绝对地址（浏览器直连 CDN，不消耗 Worker 请求额度）；
+- **`.m3u8` 子清单 / http 明文分片** → `源 origin + /proxy?url=<encoded>`；
+- **`#EXT-X-KEY` 的 `URI="..."`** → `源 origin + /proxy?url=<encoded>`；
+- **`#EXT-X-MAP` 的 `URI="..."`** → https 直连，否则代理。
+
+如果源站 CDN 校验 Referer/UA 导致分片不能直连，再把分片改回 `源 origin + /proxy?url=<encoded>`（旧行为，会按分片消耗 Worker 请求额度）。完整模板见 `sources/tutorial.js` 的 `rewriteM3u8Text` 与 [quota-optimization.md](quota-optimization.md)。
+
+注意：如果 m3u8 由源 Worker 自己返回且其中是**裸相对路径**（如 `seg-1.ts`），前端不会按行补全，必须改写成绝对 URL 或 `/proxy?url=...`；`tools/source_check.mjs` 会对这种形态以及「分片仍经源代理」给出 WARN。
 
 ---
 
@@ -144,7 +154,7 @@ const routes = {
 ```
 
 - 键名必须是根相对路径（以 `/` 开头，不含查询串），并同时列进 `manifest.routes`。
-- 远程源：通过 `https://<壳>/s/<id>/img?...` 访问；内置源：通过 `https://<壳>/img?...` 访问。
+- 远程源：通过 `https://<源地址>/img?...` 访问（壳/前端补全绝对地址；`https://<壳>/s/<id>/img?...` 为兼容/回退网关）；内置源：通过 `https://<壳>/img?...` 访问。
 - `routes` 路径与标准接口（`/home` 等）冲突时，以标准接口优先（源内 `fetch` 分发顺序约定：`/source.json`、`/health` → 标准接口 → `routes` → 404）。
 
 ---
@@ -161,7 +171,7 @@ const routes = {
 6. 其他 → `404` + `{ error: "Not Found", path, source }`。
 7. 捕获异常 → `500` + `{ error: message, source }`。
 
-CORS 头建议所有 JSON 响应都带，便于壳直接 `fetch` 源 Worker 做导入校验与刷新。
+CORS 头要求所有响应都带 `Access-Control-Allow-Origin: *`：v2.1.0 起浏览器直接请求源 Worker 的 JSON、`/play`、`/proxy`、`/img`，缺 CORS 头会跨域失败（壳导入校验/刷新时也会 `fetch` 源）。
 
 ---
 

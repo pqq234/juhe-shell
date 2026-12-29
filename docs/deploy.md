@@ -44,7 +44,7 @@ npx wrangler pages deploy . --project-name=juhe-shell
 
 ```bash
 curl https://<your-shell>.pages.dev/health
-# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":false}
+# {"ok":true,"name":"聚合影视-壳","version":"2.1.0","builtin":0,"kv":false}
 ```
 
 此时 `kv:false` 正常，下一步绑定 KV。
@@ -62,7 +62,7 @@ curl https://<your-shell>.pages.dev/health
 
 ```bash
 curl https://<your-shell>.pages.dev/health
-# {"ok":true,"name":"聚合影视-壳","version":"2.0.0","builtin":0,"kv":true}
+# {"ok":true,"name":"聚合影视-壳","version":"2.1.0","builtin":0,"kv":true}
 ```
 
 `"kv":true` 即生效。之后在页面导入的源会写入 KV key `sources_state`，重新部署、换节点、清缓存都不会丢。
@@ -203,6 +203,7 @@ curl -X POST "$SHELL/api/sources/import" \
 - **改壳/前端**：修改 `shell/` 下文件 → `node build.mjs` → 重新部署 Pages。
 - **源增删（远程源）**：页面「＋ 导入源」/ `✕` 移除，无需重新部署壳；数据在 KV `sources_state` 里。
 - **增加内置源（可选）**：把源文件放进 `sources/<id>.js`，在 `sources/index.json` 的 `sources` 数组加 `{ "id": "<id>" }`，`node build.mjs` 后重新部署 Pages。
+- **从 v2.0.0 升级到 v2.1.0（额度优化）**：① 重新 `node build.mjs` 并部署壳（有 KV 绑定的目录记得带 `wrangler.toml` 或 Dashboard 已绑 `SOURCES`）；② 用 v2.1.0 源模板（分片直连）更新并重新部署各远程源；③ 不需要重新导入源、不需要清 KV，`/health` 的 `version` 应为 `2.1.0`。壳与源可分别升级、互不阻塞（旧源配新壳仍可用，只是分片不享受直连）。完整步骤与验证见 [quota-optimization.md](quota-optimization.md)。
 
 ---
 
@@ -218,12 +219,13 @@ curl -X POST "$SHELL/api/sources/import" \
 | 导入提示「源清单 id 不合法」 | `manifest.id` 需 2–24 位小写字母、数字、`-`、`_`，字母或数字开头。 |
 | 导入提示「与内置源 id 冲突」 | 该 id 已被壳的内置源占用；改源 `manifest.id` 重新部署。 |
 | 页面能打开但源列表/详情空白 | 看源 Worker 直连接口是否返回数据：`<源地址>/home`、`<源地址>/category?tid=duanju&pg=1&sort=hits&type=6`；再用 `source_check.mjs <源地址>` 定位失败项。 |
-| 图片不显示 | 源清单 `imgProxy` 指向的 `routes` 是否实现、是否列进 `manifest.routes`；远程源会走 `/s/<id>/img?url=...`。 |
-| 播放 404 / 黑屏 | 播放地址为源内相对路径时必须出现在 `manifest.routes`；m3u8 分片不能是裸相对路径，要改写成绝对 URL 或 `/proxy?url=...`；参考 `source_check.mjs` 的 WARN。 |
-| 视频跨域/防盗链失败 | 在源里用 `/proxy` 代理 m3u8、分片与 key，返回源内 `routes` 相对路径，由壳网关 `/s/<id>/proxy` 统一同源输出。 |
+| 图片不显示 | 源清单 `imgProxy` 指向的 `routes` 是否实现、是否列进 `manifest.routes`；v2.1.0 远程源直连 `https://<源地址>/img?url=...`（`/s/<id>/img?url=...` 为兼容回退），同时确认源域名浏览器可达且返回 `Access-Control-Allow-Origin: *`。 |
+| 播放 404 / 黑屏 | 播放地址为源内相对路径时必须出现在 `manifest.routes`；m3u8 分片不能是裸相对路径；v2.1.0 默认分片直连源站 CDN，源站校验 Referer/UA 的分片改回 `/proxy?url=...` 走代理；参考 `source_check.mjs` 的 WARN。 |
+| 视频跨域/防盗链失败 | v2.1.0 浏览器直连源 Worker：源所有响应加 `Access-Control-Allow-Origin: *`；源域名不可直连时优先改用 Pages Functions（`*.pages.dev`）；分片被 CDN 拦（403）时把分片改回 `/proxy?url=...` 代理。 |
 | 导入报 401 / 需要管理口令 | 壳设置了 `ADMIN_TOKEN`；页面弹层底部填写口令，或接口加 `x-admin-token`。 |
 | 导入时报内网地址被拒 | 线上禁止导入内网/本机地址；本机调试可临时设 `ALLOW_PRIVATE_SOURCES=1`（测完删除）。 |
-| 源明明能访问但壳里报错 | 检查壳与源的 CORS：源响应需带 `Access-Control-Allow-Origin: *`（示例源自带）；检查源是否被 Cloudflare 限流。 |
+| 源明明能访问但壳里报错/页面空白 | 检查源响应的 `Access-Control-Allow-Origin: *`（示例源自带；v2.1.0 浏览器直连必需）；检查源域名是否能在浏览器直连（`workers.dev` 可能被阻断，改用 `pages.dev`）；检查源是否被 Cloudflare 限流。 |
+| 升级 v2.1.0 后分片仍走源代理 / 额度没降 | 源还是旧版 m3u8 改写（分片全部 `/proxy?url=...`）；按 [quota-optimization.md](quota-optimization.md) 第 4 节改源并重新部署。 |
 | 改了 `sources/demo.js` 但壳里没变 | 内置源需要重新 `node build.mjs` 并部署；远程源需要重新部署对应 Worker，并在壳里刷新/重新导入。 |
 
 ---
@@ -240,4 +242,8 @@ curl -s "$SHELL/health"
 curl -s "$SHELL/api/sources"
 curl -s "$SHELL/home?src=demo" | head -c 300
 curl -s "$SHELL/s/demo/source.json"
+
+# v2.1.0 额度优化验证
+curl -s https://juhe-src-demo.pages.dev/play?id=<playId>&src=demo   # url 应为源站绝对地址
+curl -s -I https://juhe-src-demo.pages.dev/home | grep -i access-control   # 应含 *
 ```

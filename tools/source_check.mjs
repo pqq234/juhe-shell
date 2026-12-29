@@ -8,8 +8,8 @@
  * 用法二（本地起临时服务，检查 sources/<id>.js 源文件，不需要部署）：
  *   node tools/source_check.mjs --file sources/demo.js
  *
- * 检查内容：source.json 清单合法性、CORS、/health、/stats、/home、/category、
- * /detail（含 vod_play_url 解析）、/play（播放地址与 m3u8 形态）、/search、/go。
+ * 检查内容：source.json 清单合法性、CORS（OPTIONS + GET，浏览器直连需要）、/health、/stats、/home、/category、
+ * /detail（含 vod_play_url 解析）、/play（播放地址与 m3u8 形态，含分片是否直连 CDN 的额度检查）、/search、/go。
  * 退出码 0 = 无失败项；1 = 有失败项。
  */
 import http from "node:http";
@@ -74,7 +74,7 @@ async function check(base) {
   const imgProxy = String(manifest.imgProxy || "");
   if (imgProxy.charAt(0) === "/" && imgProxy.charAt(1) !== "/") {
     const p = imgProxy.split(/[?#]/)[0];
-    if (!routes.includes(p)) wn("imgProxy 指向相对路径 " + p + "，但 manifest.routes 未包含它（内置模式会 404，远程模式相对 JSON 地址不会被改写到 /s/<id>）");
+    if (!routes.includes(p)) wn("imgProxy 指向相对路径 " + p + "，但 manifest.routes 未包含它（内置模式会 404；远程模式前端/壳不会把未命中 routes 的相对路径补成源站绝对地址）");
     else ok("imgProxy 相对路径已在 routes 注册：" + p);
   }
   for (const k of ["types", "sorts", "ranks", "secs"]) {
@@ -91,6 +91,9 @@ async function check(base) {
   const optReq = await fetch(base + "/", { method: "OPTIONS", signal: AbortSignal.timeout(10000) }).catch(() => null);
   if (optReq && (optReq.status === 200 || optReq.status === 204) && optReq.headers.get("access-control-allow-origin")) ok("OPTIONS 预检可用，CORS=" + optReq.headers.get("access-control-allow-origin"));
   else wn("OPTIONS 预检未返回 204/200 或缺少 Access-Control-Allow-Origin（或当前网络不可达）");
+  const acao = (mr.headers && (mr.headers.get("access-control-allow-origin") || "")) || h.headers.get("access-control-allow-origin") || "";
+  if (acao === "*" || /^https?:\/\//i.test(acao)) ok("GET 响应带 Access-Control-Allow-Origin=" + acao + "（浏览器直连源 Worker 需要）");
+  else wn("GET 响应缺少 Access-Control-Allow-Origin（v2.1.0 起浏览器直连源 Worker，JSON / /play / routes 响应都需带 *）");
   const h = await get(base + "/health");
   if (h.ok && h.json && h.json.ok === true) ok("/health 返回 ok:true（" + h.ms + "ms）");
   else bad("/health 未返回 {ok:true}（" + (h.err || ("HTTP " + h.status)) + "）");
@@ -160,38 +163,50 @@ async function check(base) {
       const u = pl.json.url;
       ok("/play 返回 url=" + u.slice(0, 110) + (u.length > 110 ? "…" : ""));
       const shape = u.charAt(0) === "/" && u.charAt(1) !== "/" ? "relative" : /^https?:\/\//i.test(u) ? "absolute" : "other";
+      let sourceHost = "";
+      try { sourceHost = new URL(base).host; } catch (e) {}
+      let playHost = "";
+      if (shape === "absolute") { try { playHost = new URL(u).host; } catch (e) {} }
       if (shape === "relative") {
         const p = u.split(/[?#]/)[0];
-        if (routes.some(r => p === r || p.indexOf(r + "/") === 0)) ok("相对播放地址命中 routes，壳会改写成 /s/" + manifest.id + u);
-        else wn("相对播放地址 " + p + " 不在 manifest.routes 里，壳不会改写，浏览器会请求壳根路径而 404；建议返回绝对地址或把该路径加进 routes");
+        if (routes.some(r => p === r || p.indexOf(r + "/") === 0)) ok("相对播放地址命中 routes：" + p + "（前端直连源站时会补成 源地址 + " + u + "）");
+        else wn("相对播放地址 " + p + " 不在 manifest.routes 里，前端不会补全，浏览器会请求壳根路径而 404；建议返回绝对地址或把该路径加进 routes");
       } else if (shape === "absolute") {
-        try {
-          const pu = new URL(u);
-          const bu = new URL(base);
-          if (pu.host === bu.host) wn("url 指向源 Worker 自身（" + pu.host + "），壳会改写为同源 /s/" + manifest.id + "/...；如非必须建议在源内用相对 routes 路径");
-        } catch (e) {}
+        if (sourceHost && playHost === sourceHost) ok("播放地址指向源 Worker 自身（" + playHost + "），浏览器将直连源站");
       }
-      // 尝试取 m3u8 首段文本（只有地址落在源 Worker 自身域名、会被壳网关改写的 m3u8 才需要检查相对路径问题）
-      let proxiedByGateway = false;
-      if (shape === "absolute") { try { proxiedByGateway = new URL(u).host === new URL(base).host; } catch (e) {} }
+      // 取 m3u8 首段文本：v2.1.0 直连模式下重点检查分片是否直连 CDN（仍走源 Worker 代理会按分片消耗额度）
       if (shape === "absolute") {
         const m = await get(u, { timeout: 15000 });
         if (!m.ok) {
-          wn("本地/节点直取播放地址失败（" + (m.err || ("HTTP " + m.status)) + "）；若地址在源 Worker 域名上且本机不可达可忽略，导入壳后由壳边缘抓取");
+          wn("本地/节点直取播放地址失败（" + (m.err || ("HTTP " + m.status)) + "）；若地址在源 Worker 域名上且本机不可达可忽略，导入壳后由浏览器/壳边缘抓取");
         } else {
           const head = m.text.slice(0, 200);
           if (head.indexOf("#EXTM3U") >= 0) {
             ok("播放地址是可访问的 m3u8（" + m.ms + "ms，ct=" + m.ct.slice(0, 40) + "）");
             const lines = m.text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
             const segs = lines.filter(l => l.charAt(0) !== "#");
+            const isSourceUrl = (x) => {
+              if (x.charAt(0) === "/" && x.charAt(1) !== "/") return true;
+              if (/^https?:\/\//i.test(x) && sourceHost) { try { return new URL(x).host === sourceHost; } catch (e) { return false; } }
+              return false;
+            };
             const firstSeg = segs[0] || "";
-            if (firstSeg && proxiedByGateway && !/^(https?:)?\/\//i.test(firstSeg) && !firstSeg.startsWith("/") && !firstSeg.startsWith("data:")) {
-              wn("该 m3u8 由源 Worker 自己提供（壳会经 /s/<id>/... 反代改写），其中分片是相对路径（" + firstSeg.slice(0, 50) + "）……：壳网关只改写指向源 Worker 的绝对地址和以 / 开头且在 routes 内的路径，裸相对路径会拼错；请在源里改写为绝对 URL 或 /proxy?url=... 形式");
-            } else if (firstSeg) ok("m3u8 分片地址形态正常：" + firstSeg.slice(0, 90));
+            if (firstSeg && !/^(https?:)?\/\//i.test(firstSeg) && firstSeg.charAt(0) !== "/" && !firstSeg.startsWith("data:")) {
+              if (sourceHost && playHost === sourceHost) wn("m3u8 分片是裸相对路径（" + firstSeg.slice(0, 50) + "）：m3u8 由源 Worker 返回时浏览器会拼到源域名下，请在源里改写成绝对 URL 或 /proxy?url=... 形式");
+              else ok("外部 m3u8 的相对分片由浏览器按 m3u8 地址正常解析：" + firstSeg.slice(0, 70));
+            } else if (firstSeg && isSourceUrl(firstSeg)) {
+              wn("m3u8 分片仍经源 Worker 代理（" + firstSeg.slice(0, 70) + "）：每个分片都会消耗一次 Worker 请求额度；v2.1.0 推荐 https 分片直连源站，仅子清单/AES key/非 https 分片代理（模板见 sources/tutorial.js 的 rewriteM3u8Text）");
+            } else if (firstSeg) {
+              ok("m3u8 分片直连外部 CDN（不消耗 Worker 请求）：" + firstSeg.slice(0, 90));
+            }
+            if (segs.length > 1) {
+              const proxied = segs.filter(isSourceUrl).length;
+              if (proxied) wn("共 " + segs.length + " 个分片中有 " + proxied + " 个仍走代理/源 Worker，可改为直连以省额度");
+            }
             const keyLine = lines.find(l => l.indexOf("#EXT-X-KEY") === 0 && /URI=/.test(l));
             if (keyLine) {
               const km = /URI="([^"]+)"/.exec(keyLine);
-              if (km && proxiedByGateway && !/^(https?:)?\/\//i.test(km[1]) && km[1].charAt(0) !== "/") {
+              if (km && km[1] && !/^(https?:)?\/\//i.test(km[1]) && km[1].charAt(0) !== "/") {
                 wn("m3u8 的 AES key URI 为相对路径（" + km[1].slice(0, 60) + "），请在源里改写成绝对 URL / 代理地址");
               } else if (km) ok("m3u8 含加密分片，key URI=" + km[1].slice(0, 90));
             }
